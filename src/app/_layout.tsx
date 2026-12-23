@@ -6,6 +6,8 @@ import { ThemeProvider } from "expo-router/react-navigation";
 import { StatusBar } from "expo-status-bar";
 import { useColorScheme } from "nativewind";
 
+import { CountdownsProvider } from "@/context/countdowns";
+
 import { NAV_THEME } from "../lib/theme";
 
 export default function RootLayout() {
@@ -14,9 +16,11 @@ export default function RootLayout() {
 
   return (
     <ThemeProvider value={NAV_THEME[scheme]}>
-      <StatusBar style={scheme === "dark" ? "light" : "dark"} />
-      <Stack />
-      <PortalHost />
+      <CountdownsProvider>
+        <StatusBar style={scheme === "dark" ? "light" : "dark"} />
+        <Stack />
+        <PortalHost />
+      </CountdownsProvider>
     </ThemeProvider>
   );
 }
