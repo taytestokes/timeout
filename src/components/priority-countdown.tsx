@@ -26,7 +26,7 @@ export function PriorityCountdown({ countdown, now }: PriorityCountdownProps) {
         accessibilityLabel={`Priority countdown: ${countdown.title}, ${days} days, ${hours} hours, ${minutes} minutes remaining`}
       >
         <View className="items-center rounded-3xl border border-border bg-card px-6 py-8 shadow-sm shadow-black/5">
-          <Text className="mb-5 text-center text-2xl text-semibold font-medium">
+          <Text className="mb-5 text-center text-2xl text-semibold font-medium text-foreground">
             {countdown.title}
           </Text>
 
