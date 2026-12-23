@@ -1,4 +1,6 @@
 import { Link, Stack } from "expo-router";
+import * as SplashScreen from "expo-splash-screen";
+import { useEffect } from "react";
 import { SectionList, View } from "react-native";
 
 import { CountdownCard } from "@/components/countdown-card";
@@ -24,6 +26,10 @@ const byTargetDate = (a: Countdown, b: Countdown) =>
 export default function HomeScreen() {
   const { countdowns, isLoaded } = useCountdowns();
   const now = useNow();
+
+  useEffect(() => {
+    if (isLoaded) SplashScreen.hideAsync();
+  }, [isLoaded]);
 
   const upcomingAll = countdowns
     .filter((c) => !isPast(c.targetDate, now))
@@ -59,7 +65,7 @@ export default function HomeScreen() {
       ) : countdowns.length === 0 ? (
         <View className="flex-1 items-center justify-center gap-4 p-6">
           <Text className="text-center text-sm text-muted-foreground">
-            Looks like you don't have any countdowns yet. Create one to start
+            Looks like you don’t have any countdowns yet. Create one to start
             counting down to something.
           </Text>
           <Link href="/countdown/new" asChild>
