@@ -77,6 +77,12 @@ export default function HomeScreen() {
           )}
         />
       )}
+
+      <View>
+        <Text className="text-center text-muted-foreground">
+          Made for Genesee ❤️
+        </Text>
+      </View>
     </>
   );
 }

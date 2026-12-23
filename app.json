@@ -4,15 +4,13 @@
     "slug": "timeout",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./assets/images/icon.png",
+    "icon": "./assets/images/timeout-logo.png",
     "scheme": "timeout",
     "userInterfaceStyle": "automatic",
-    "platforms": [
-      "ios"
-    ],
+    "platforms": ["ios"],
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.<yourname>.timeout",
+      "bundleIdentifier": "com.taytestokes.timeout",
       "infoPlist": {
         "UISupportedInterfaceOrientations~ipad": [
           "UIInterfaceOrientationPortrait",
@@ -27,9 +25,10 @@
       [
         "expo-splash-screen",
         {
-          "image": "./assets/images/splash-icon.png",
+          "image": "./assets/images/timeout-logo.png",
           "imageWidth": 200,
           "resizeMode": "contain",
+          "borderRadius": 2,
           "backgroundColor": "#ffffff",
           "dark": {
             "backgroundColor": "#000000"
