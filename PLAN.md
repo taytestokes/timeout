@@ -3132,9 +3132,287 @@ Commit: `feat: add priority empty state and secret message`.
 
 ---
 
+# Phase 11 — Notifications when a countdown ends
+
+**Goal:** When a countdown reaches zero, iOS shows a notification, even if the app is closed.
+Tapping it opens the celebration modal with confetti.
+
+These are **local notifications**: the app asks iOS to show an alert at a specific date, and iOS
+handles delivery. There's no server, no push certificates, and no push tokens. (**Push**
+notifications are a different thing: a server sends them through Apple. You'd only need them if
+something off the phone had to trigger alerts.)
+
+**The plan in one sentence:** whenever the countdowns change, make the set of scheduled
+notifications match the set of upcoming countdowns.
+
+### Step 11.1 — Install `expo-notifications`
+
+```sh
+npx @expo/agent-cli install expo-notifications
+```
+
+Then add the config plugin to the end of the `plugins` array in `app.json`:
+
+```json
+      "@react-native-community/datetimepicker",
+      [
+        "expo-notifications",
+        {
+          "enableRemoteNotifications": false
+        }
+      ]
+    ],
+```
+
+**Why `enableRemoteNotifications: false`:** by default the plugin adds Apple's push notification
+entitlement to the app. Timeout only uses local notifications, so turning it off keeps builds and
+signing simpler (no push capability needed in your Apple account).
+
+**Expo Go vs. your build:** Expo Go on iOS already includes `expo-notifications`, so a reload is
+enough there. Your own builds (`npx expo run:ios`, Release builds, or cloud builds) contain native
+code, so rebuild them once after installing.
+
+### Step 11.2 — The notifications module
+
+This file owns everything about notifications: how they look while the app is open, asking for
+permission, and keeping the schedule in sync.
+
+`src/lib/notifications.ts`:
+
+```ts
+import * as Notifications from "expo-notifications";
+
+import type { Countdown } from "@/types/countdown";
+
+// iOS keeps at most 64 pending local notifications per app.
+const MAX_SCHEDULED = 64;
+
+Notifications.setNotificationHandler({
+  handleNotification: async () => ({
+    shouldShowBanner: true,
+    shouldShowList: true,
+    shouldPlaySound: true,
+    shouldSetBadge: false,
+  }),
+});
+
+export async function requestNotificationPermission() {
+  const current = await Notifications.getPermissionsAsync();
+  if (current.granted || !current.canAskAgain) return current.granted;
+  const result = await Notifications.requestPermissionsAsync();
+  return result.granted;
+}
+
+async function sync(countdowns: Countdown[]) {
+  const { granted } = await Notifications.getPermissionsAsync();
+  if (!granted) return;
+
+  const now = Date.now();
+  const upcoming = countdowns
+    .filter((c) => new Date(c.targetDate).getTime() > now)
+    .sort(
+      (a, b) =>
+        new Date(a.targetDate).getTime() - new Date(b.targetDate).getTime(),
+    )
+    .slice(0, MAX_SCHEDULED);
+  const wanted = new Set(upcoming.map((c) => c.id));
+
+  const scheduled = await Notifications.getAllScheduledNotificationsAsync();
+  await Promise.all(
+    scheduled
+      .filter((n) => !wanted.has(n.identifier))
+      .map((n) => Notifications.cancelScheduledNotificationAsync(n.identifier)),
+  );
+
+  await Promise.all(
+    upcoming.map((c) =>
+      Notifications.scheduleNotificationAsync({
+        identifier: c.id,
+        content: {
+          title: c.title,
+          body: "Your countdown is complete 🎉",
+          sound: "default",
+          data: { url: `/countdown/${c.id}/done` },
+        },
+        trigger: {
+          type: Notifications.SchedulableTriggerInputTypes.DATE,
+          date: new Date(c.targetDate),
+        },
+      }),
+    ),
+  );
+}
+
+let queue = Promise.resolve();
+
+// Runs one sync at a time so an older sync can't reschedule a countdown a newer one removed.
+export function syncCountdownNotifications(countdowns: Countdown[]) {
+  queue = queue
+    .then(() => sync(countdowns))
+    .catch((error) => console.warn("Failed to sync notifications", error));
+  return queue;
+}
+```
+
+**How it works:**
+
+- **`setNotificationHandler`** decides what happens when a notification fires *while the app is
+  open*. By default iOS hides it; this shows the banner and plays the sound. When the app is in
+  the background or closed, iOS shows it on its own.
+- **The countdown's id is the notification's `identifier`.** Scheduling again with the same
+  identifier replaces the old notification, so an edited date just overwrites the old one. No
+  separate "notification id" needs to be stored.
+- **`sync` reconciles instead of tracking events.** Rather than separate code paths for add,
+  edit, and delete, it cancels any scheduled notification whose countdown no longer needs one
+  (deleted, or moved into the past), then schedules every upcoming countdown. One function covers
+  every change, including the first load.
+- **The 64 limit:** iOS silently drops pending notifications past 64, so the list is sorted by
+  soonest and trimmed. If you ever have more, the later ones get scheduled as earlier ones fire
+  and the list changes.
+- **`data.url`** travels with the notification so the tap handler (Step 11.4) knows where to
+  navigate.
+- **The `queue`:** each sync waits for the previous one to finish. Without it, two quick changes
+  could overlap: an older sync could schedule a countdown right after a newer sync canceled it.
+- **No permission, no work:** if the user said no, `sync` returns early and the app works as
+  before.
+
+### Step 11.3 — Sync on every change, and ask for permission
+
+**a) Sync whenever the countdowns change.** In `src/context/countdowns.tsx`, import the sync
+function:
+
+```ts
+import { createId } from "@/lib/id";
+import { syncCountdownNotifications } from "@/lib/notifications";
+```
+
+Then call it in the effect that already saves:
+
+```tsx
+  useEffect(() => {
+    if (!state.isLoaded) return;
+    saveCountdowns(state.countdowns);
+    syncCountdownNotifications(state.countdowns);
+  }, [state.countdowns, state.isLoaded]);
+```
+
+This runs after the initial load too, so notifications stay correct even if something changed
+while the app wasn't running (for example, the app was reinstalled).
+
+**b) Ask for permission when the first countdown is created.** Asking at launch is jarring and
+users tend to say no. Asking right when they create a countdown makes the reason obvious.
+
+`src/app/countdown/new.tsx`:
+
+```tsx
+import * as Haptics from "expo-haptics";
+import { useRouter } from "expo-router";
+
+import { CountdownForm } from "@/components/countdown-form";
+import { useCountdowns } from "@/context/countdowns";
+import { requestNotificationPermission } from "@/lib/notifications";
+
+export default function NewCountdownScreen() {
+  const router = useRouter();
+  const { addCountdown } = useCountdowns();
+
+  return (
+    <CountdownForm
+      submitLabel="Create"
+      onSubmit={async (input) => {
+        await requestNotificationPermission();
+        addCountdown(input);
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        router.back();
+      }}
+    />
+  );
+}
+```
+
+- **Why `await` before `addCountdown`:** adding triggers a sync. If the user hadn't answered yet,
+  the sync would see "no permission" and skip, so the first countdown would never get a
+  notification.
+- **iOS only shows the prompt once.** After that, `requestNotificationPermission` returns
+  immediately with the saved answer (`canAskAgain` is false). If someone said no, they can turn
+  notifications on later in Settings, and the next change to any countdown schedules everything.
+
+### Step 11.4 — Open the celebration when a notification is tapped
+
+`src/hooks/use-notification-observer.ts`:
+
+```ts
+import * as Notifications from "expo-notifications";
+import { router, type Href } from "expo-router";
+import { useEffect } from "react";
+
+function redirect(notification: Notifications.Notification) {
+  const url = notification.request.content.data?.url;
+  if (typeof url === "string") {
+    router.push(url as Href);
+  }
+}
+
+export function useNotificationObserver() {
+  useEffect(() => {
+    const response = Notifications.getLastNotificationResponse();
+    if (response?.notification) {
+      redirect(response.notification);
+    }
+
+    const subscription = Notifications.addNotificationResponseReceivedListener(
+      (response) => redirect(response.notification),
+    );
+    return () => subscription.remove();
+  }, []);
+}
+```
+
+Call it in `src/app/_layout.tsx`:
+
+```tsx
+import { CountdownsProvider } from "@/context/countdowns";
+import { useNotificationObserver } from "@/hooks/use-notification-observer";
+```
+
+```tsx
+export default function RootLayout() {
+  const { colorScheme } = useColorScheme();
+  const scheme = colorScheme ?? "light";
+  useNotificationObserver();
+```
+
+**How it works:**
+
+- **Two cases:** if the app was already running, the listener fires when the notification is
+  tapped. If the tap *launched* the app, the tap happened before any listener existed, so
+  `getLastNotificationResponse()` picks it up on startup.
+- **Why the module-level `router` here** (instead of `useRouter()` like the screens): the effect
+  must run exactly once. With a hook's value as a dependency, a re-run would push the last
+  notification's screen a second time.
+- **`as Href`:** typed routes can't know what string is inside the notification's data, so the
+  cast tells TypeScript you're vouching for it. You built the URL yourself in Step 11.2.
+- **Cold start:** the celebration screen already waits for the countdown to load (it only renders
+  the card once `countdown` exists), so it works even when the tap launches the app.
+
+**Checkpoint:**
+
+1. Create a countdown 2 minutes from now. Allow notifications when asked.
+2. Leave the app open. When it hits zero, a banner appears. Tap it: the celebration modal opens
+   with confetti.
+3. Create another one 2 minutes out, then go to the home screen (Cmd+Shift+H in the simulator).
+   The notification appears; tap it and the app opens to the celebration.
+4. Edit a countdown's date, then delete another one. Only the edited one should notify, at its new
+   time.
+5. Swipe the app away from the app switcher, then wait. Notifications still arrive.
+
+Commit: `feat: notify when a countdown ends`.
+
+---
+
 ## Ideas after v1
 
-- Local notification when a countdown ends (`expo-notifications`)
+- More reminders per countdown (1 day before, 1 hour before)
 - Home screen widget
 - iPad: two-column grid of cards, or a split layout with the list beside the detail view
 - Repeating countdowns (birthdays, anniversaries)

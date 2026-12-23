@@ -9,6 +9,7 @@ import { StatusBar } from "expo-status-bar";
 import { useColorScheme } from "nativewind";
 
 import { CountdownsProvider } from "@/context/countdowns";
+import { useNotificationObserver } from "@/hooks/use-notification-observer";
 
 import { NAV_THEME } from "../lib/theme";
 
@@ -17,6 +18,7 @@ SplashScreen.preventAutoHideAsync();
 export default function RootLayout() {
   const { colorScheme } = useColorScheme();
   const scheme = colorScheme ?? "light";
+  useNotificationObserver();
 
   return (
     <ThemeProvider value={NAV_THEME[scheme]}>

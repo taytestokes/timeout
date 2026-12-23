@@ -7,6 +7,7 @@ import {
 } from "react";
 
 import { createId } from "@/lib/id";
+import { syncCountdownNotifications } from "@/lib/notifications";
 import { loadCountdowns, saveCountdowns } from "@/lib/storage";
 import type { Countdown, CountdownInput } from "@/types/countdown";
 
@@ -99,6 +100,7 @@ export function CountdownsProvider({ children }: PropsWithChildren) {
   useEffect(() => {
     if (!state.isLoaded) return;
     saveCountdowns(state.countdowns);
+    syncCountdownNotifications(state.countdowns);
   }, [state.countdowns, state.isLoaded]);
 
   const addCountdown = (input: CountdownInput) => {
