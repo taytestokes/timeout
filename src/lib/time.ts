@@ -28,7 +28,7 @@ export function getTimeRemaining(
   };
 }
 
-const pad = (n: number) => String(n).padStart(2, "0");
+export const pad = (n: number) => String(n).padStart(2, "0");
 
 export function formatDDHHMM({ days, hours, minutes }: TimeRemaining) {
   return `${pad(days)}:${pad(hours)}:${pad(minutes)}`;

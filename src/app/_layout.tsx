@@ -18,7 +18,18 @@ export default function RootLayout() {
     <ThemeProvider value={NAV_THEME[scheme]}>
       <CountdownsProvider>
         <StatusBar style={scheme === "dark" ? "light" : "dark"} />
-        <Stack />
+        <Stack>
+          <Stack.Screen name="index" options={{ title: "Timeout" }} />
+          <Stack.Screen name="countdown/[id]/index" options={{ title: "" }} />
+          <Stack.Screen
+            name="countdown/new"
+            options={{ presentation: "modal", title: "New Countdown" }}
+          />
+          <Stack.Screen
+            name="countdown/[id]/edit"
+            options={{ presentation: "modal", title: "Edit Countdown" }}
+          />
+        </Stack>
         <PortalHost />
       </CountdownsProvider>
     </ThemeProvider>
