@@ -752,24 +752,55 @@ Commit: `feat: add countdown data layer`.
 
 ### Step 4.1 — Declare the routes in the root Stack
 
-Create empty placeholder files first (each exporting a component that returns `null`):
-`src/app/countdown/new.tsx`, `src/app/countdown/[id]/index.tsx`, `src/app/countdown/[id]/edit.tsx`.
-
-Then update the Stack in `_layout.tsx`:
+Create placeholder files first: `src/app/countdown/new.tsx`, `src/app/countdown/[id]/index.tsx`,
+and `src/app/countdown/[id]/edit.tsx`. Every route file must have a default export, so put
+this in each one:
 
 ```tsx
-<Stack>
-  <Stack.Screen name="index" options={{ title: "Timeout" }} />
-  <Stack.Screen name="countdown/[id]/index" options={{ title: "" }} />
-  <Stack.Screen
-    name="countdown/new"
-    options={{ presentation: "modal", title: "New Countdown" }}
-  />
-  <Stack.Screen
-    name="countdown/[id]/edit"
-    options={{ presentation: "modal", title: "Edit Countdown" }}
-  />
-</Stack>
+export default function Placeholder() {
+  return null;
+}
+```
+
+Then update `src/app/_layout.tsx`:
+
+```tsx
+import "../../global.css";
+
+import { PortalHost } from "@rn-primitives/portal";
+import { Stack } from "expo-router";
+import { ThemeProvider } from "expo-router/react-navigation";
+import { StatusBar } from "expo-status-bar";
+import { useColorScheme } from "nativewind";
+
+import { CountdownsProvider } from "@/context/countdowns";
+import { NAV_THEME } from "@/lib/theme";
+
+export default function RootLayout() {
+  const { colorScheme } = useColorScheme();
+  const scheme = colorScheme ?? "light";
+
+  return (
+    <ThemeProvider value={NAV_THEME[scheme]}>
+      <CountdownsProvider>
+        <StatusBar style={scheme === "dark" ? "light" : "dark"} />
+        <Stack>
+          <Stack.Screen name="index" options={{ title: "Timeout" }} />
+          <Stack.Screen name="countdown/[id]/index" options={{ title: "" }} />
+          <Stack.Screen
+            name="countdown/new"
+            options={{ presentation: "modal", title: "New Countdown" }}
+          />
+          <Stack.Screen
+            name="countdown/[id]/edit"
+            options={{ presentation: "modal", title: "Edit Countdown" }}
+          />
+        </Stack>
+        <PortalHost />
+      </CountdownsProvider>
+    </ThemeProvider>
+  );
+}
 ```
 
 **Concept:** Folders without their own `_layout.tsx` are flattened into the parent Stack, so
@@ -781,13 +812,87 @@ all four screens share one stack. `[id]` is a dynamic segment. `/countdown/abc12
 `src/components/countdown-display.tsx` renders `DD:HH:MM` and takes a `size` prop
 (`'sm' | 'lg'`). The `lg` size also shows small `DAYS  HRS  MIN` labels under each number.
 
-Hints:
+First, export the padding helper from `src/lib/time.ts` (change `const pad` to `export const pad`):
 
-- Props: `{ targetDate: string; now: number; size?: 'sm' | 'lg' }`.
-- Call `getTimeRemaining` and `formatDDHHMM`.
-- Use tabular numbers (`style={{ fontVariant: ['tabular-nums'] }}`) so the digits don't
-  shift width as they change.
-- For `lg`, render three columns (number + label) separated by `:` instead of one string.
+```ts
+export const pad = (n: number) => String(n).padStart(2, "0");
+```
+
+`src/components/countdown-display.tsx`:
+
+```tsx
+import { Fragment } from "react";
+import { View } from "react-native";
+
+import { Text } from "@/components/ui/text";
+import { formatDDHHMM, getTimeRemaining, pad } from "@/lib/time";
+
+type CountdownDisplayProps = {
+  targetDate: string;
+  now: number;
+  size?: "sm" | "lg";
+};
+
+export function CountdownDisplay({
+  targetDate,
+  now,
+  size = "sm",
+}: CountdownDisplayProps) {
+  const remaining = getTimeRemaining(targetDate, now);
+
+  if (size === "lg") {
+    const units = [
+      { value: remaining.days, label: "Days" },
+      { value: remaining.hours, label: "Hrs" },
+      { value: remaining.minutes, label: "Min" },
+    ];
+
+    return (
+      <View className="flex-row items-start justify-center">
+        {units.map((unit, index) => (
+          <Fragment key={unit.label}>
+            {index > 0 && (
+              <Text className="px-1 text-6xl font-bold text-muted-foreground md:text-8xl">
+                :
+              </Text>
+            )}
+            <View className="items-center">
+              <Text
+                className="text-6xl font-bold md:text-8xl"
+                style={{ fontVariant: ["tabular-nums"] }}
+              >
+                {pad(unit.value)}
+              </Text>
+              <Text className="text-xs uppercase tracking-widest text-muted-foreground">
+                {unit.label}
+              </Text>
+            </View>
+          </Fragment>
+        ))}
+      </View>
+    );
+  }
+
+  return (
+    <Text
+      className="text-lg font-semibold"
+      style={{ fontVariant: ["tabular-nums"] }}
+    >
+      {formatDDHHMM(remaining)}
+    </Text>
+  );
+}
+```
+
+**How it works:**
+
+- **`now` is a prop.** The component doesn't call `useNow()` itself. The screen owns the
+  clock, so every card shares one timer, and this component just turns inputs into output.
+- **`tabular-nums`** gives every digit the same width, so the text doesn't jitter as numbers change.
+- **The `lg` version** puts each number in its own column with its label underneath. The
+  muted `:` separators sit between columns, and `md:text-8xl` makes it bigger on wide iPad windows.
+- **Past countdowns aren't handled here.** The card and detail screen show "Ended" instead,
+  so this component only deals with time remaining.
 
 ### Step 4.3 — `CountdownCard` component
 
@@ -795,72 +900,217 @@ Hints:
 
 ```tsx
 import { Link } from "expo-router";
-import { Pressable } from "react-native";
-// Card, CardHeader, CardTitle, CardDescription, CardContent from '@/components/ui/card'
+import { Pressable, View } from "react-native";
+
+import { CountdownDisplay } from "@/components/countdown-display";
+import {
+  Card,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Text } from "@/components/ui/text";
+import { formatTargetDate, isPast } from "@/lib/time";
+import { cn } from "@/lib/utils";
+import type { Countdown } from "@/types/countdown";
+
+type CountdownCardProps = {
+  countdown: Countdown;
+  now: number;
+};
+
+export function CountdownCard({ countdown, now }: CountdownCardProps) {
+  const ended = isPast(countdown.targetDate, now);
+
+  return (
+    <Link
+      href={{ pathname: "/countdown/[id]", params: { id: countdown.id } }}
+      asChild
+    >
+      <Pressable className="active:opacity-70">
+        <Card
+          className={cn(
+            "flex-row items-center gap-4 py-4",
+            ended && "opacity-60",
+          )}
+        >
+          <CardHeader className="flex-1 pr-0">
+            <CardTitle numberOfLines={1}>{countdown.title}</CardTitle>
+            <CardDescription>
+              {formatTargetDate(countdown.targetDate)}
+            </CardDescription>
+          </CardHeader>
+
+          <View className="pr-6">
+            {ended ? (
+              <Text className="text-muted-foreground">Ended</Text>
+            ) : (
+              <CountdownDisplay targetDate={countdown.targetDate} now={now} />
+            )}
+          </View>
+        </Card>
+      </Pressable>
+    </Link>
+  );
+}
 ```
 
-Hints:
+**How it works:**
 
-- Wrap the card in `<Link href={`/countdown/${countdown.id}`} asChild><Pressable>…</Pressable></Link>`.
-- Title → `CardTitle`. Target date (`formatTargetDate`) → `CardDescription`.
-- Upcoming cards show `<CountdownDisplay size="sm" />`. Past cards show `Ended` in
-  `text-muted-foreground` and slightly reduced opacity.
+- **`Link asChild`** hands navigation to the `Pressable`, so tapping anywhere on the card
+  opens the detail screen.
+- **The object-form `href`** is checked by typed routes. If you rename the route, TypeScript
+  flags every link to it.
+- **`active:opacity-70`** is NativeWind's pressed state. It gives tap feedback with no handler code.
+- **Overriding the Card's defaults:** `Card` is a vertical stack with `gap-6 py-6`.
+  `flex-row items-center gap-4 py-4` turns it into a compact row, and `cn` makes your classes
+  replace the defaults.
+- **`CardHeader flex-1`** takes the leftover space, so the time stays snug on the right.
+  `numberOfLines={1}` cuts long titles off with "…".
+- **Past countdowns** fade (`opacity-60`) and show "Ended" instead of `00:00:00`.
 
 ### Step 4.4 — List screen
 
-`src/app/index.tsx`
-
-Steps:
-
-1. `const { countdowns, isLoaded } = useCountdowns();` and `const now = useNow();`
-2. Split into two arrays with `isPast(c.targetDate, now)`:
-   - **Upcoming**, sorted ascending by `targetDate` (soonest first).
-   - **Past**, sorted descending (most recently ended first).
-3. Render a `SectionList` with `contentInsetAdjustmentBehavior="automatic"` (required for the
-   transparent iOS header). Only include a section if it has items.
-4. `renderSectionHeader` → a small `Text` with `text-muted-foreground uppercase`.
-5. `renderItem` → `<CountdownCard countdown={item} now={now} />`.
-6. If `!isLoaded`, render nothing (avoids an empty-state flash on launch).
-7. If loaded and empty, render an empty state: a short message plus a "Create a countdown" button
-   that links to `/countdown/new`.
-8. Keep the list readable on iPad by capping its width and centering it:
-
-   ```tsx
-   <SectionList
-     contentInsetAdjustmentBehavior="automatic"
-     contentContainerClassName="w-full max-w-2xl self-center gap-3 p-4"
-     // ...
-   />
-   ```
-
-**Why cap the width:** Full-width cards on a 13" iPad in landscape are hard to scan. Capping
-the width keeps the list the same comfortable size as on iPhone.
-
-**Why `now` lives on the screen:** One `useNow()` at the top means one timer for the whole
-list. Every card receives the same `now`, so they all update together.
-
-### Step 4.5 — "New" header button
-
-Add a header button on the index screen. Inside `src/app/index.tsx`:
+`src/app/index.tsx` (this also includes the "New" header button):
 
 ```tsx
 import { Link, Stack } from "expo-router";
+import { SectionList, View } from "react-native";
 
-<Stack.Screen
-  options={{
-    headerRight: () => (
-      <Link href="/countdown/new" asChild>
-        <Button variant="ghost" size="sm">
-          <Text>New</Text>
-        </Button>
-      </Link>
-    ),
-  }}
-/>;
+import { CountdownCard } from "@/components/countdown-card";
+import { Button } from "@/components/ui/button";
+import { Text } from "@/components/ui/text";
+import { useCountdowns } from "@/context/countdowns";
+import { useNow } from "@/hooks/use-now";
+import { isPast } from "@/lib/time";
+import type { Countdown } from "@/types/countdown";
+
+type Section = {
+  title: string;
+  data: Countdown[];
+};
+
+const byTargetDate = (a: Countdown, b: Countdown) =>
+  new Date(a.targetDate).getTime() - new Date(b.targetDate).getTime();
+
+export default function HomeScreen() {
+  const { countdowns, isLoaded } = useCountdowns();
+  const now = useNow();
+
+  const upcoming = countdowns
+    .filter((c) => !isPast(c.targetDate, now))
+    .sort(byTargetDate);
+
+  const past = countdowns
+    .filter((c) => isPast(c.targetDate, now))
+    .sort((a, b) => byTargetDate(b, a));
+
+  const sections: Section[] = [];
+  if (upcoming.length > 0) sections.push({ title: "Upcoming", data: upcoming });
+  if (past.length > 0) sections.push({ title: "Past", data: past });
+
+  return (
+    <>
+      <Stack.Screen
+        options={{
+          headerRight: () => (
+            <Link href="/countdown/new" asChild>
+              <Button variant="ghost" size="sm">
+                <Text>New</Text>
+              </Button>
+            </Link>
+          ),
+        }}
+      />
+
+      {!isLoaded ? null : sections.length === 0 ? (
+        <View className="flex-1 items-center justify-center gap-4 p-6">
+          <Text className="text-xl font-semibold">No countdowns yet</Text>
+          <Text className="text-center text-muted-foreground">
+            Create one to start counting down to something.
+          </Text>
+          <Link href="/countdown/new" asChild>
+            <Button>
+              <Text>Create a countdown</Text>
+            </Button>
+          </Link>
+        </View>
+      ) : (
+        <SectionList
+          sections={sections}
+          keyExtractor={(item) => item.id}
+          extraData={now}
+          contentInsetAdjustmentBehavior="automatic"
+          contentContainerClassName="w-full max-w-2xl self-center gap-3 p-4"
+          stickySectionHeadersEnabled={false}
+          renderSectionHeader={({ section }) => (
+            <Text className="pt-4 text-xs font-semibold uppercase tracking-widest text-muted-foreground">
+              {section.title}
+            </Text>
+          )}
+          renderItem={({ item }) => <CountdownCard countdown={item} now={now} />}
+        />
+      )}
+    </>
+  );
+}
 ```
 
-**Checkpoint:** Using your temporary test data from Phase 3 (or an empty state), the list renders
-with correct sections, and the time value ticks down at the top of each minute.
+**How it works:**
+
+- **One clock for the screen.** `useNow()` at the top means one timer for the whole list.
+  Every card gets the same `now`, so they all update together.
+- **The split is recalculated every tick.** When a countdown's time arrives, it moves to Past
+  on the next render with no extra code.
+- **Sorting:** Upcoming is soonest first. Past swaps the arguments (`byTargetDate(b, a)`) to
+  show the most recently ended first. Empty sections are skipped.
+- **`extraData={now}`** tells `SectionList` to redraw when only the time changed. Lists skip
+  rows whose `data` didn't change, so without it the numbers could freeze.
+- **Three states:** while loading, the screen renders nothing (no empty-state flash on launch).
+  With no data, it shows the empty state. Otherwise, it shows the list.
+- **`contentInsetAdjustmentBehavior="automatic"`** keeps the first item out from under the
+  transparent iOS header.
+- **`max-w-2xl self-center`** caps the width on iPad. Full-width cards on a 13" iPad in
+  landscape are hard to scan.
+- **`<Stack.Screen options>` inside a screen** sets that screen's header from the screen itself.
+  Expo Router merges it with the `title` from `_layout.tsx`.
+
+### Step 4.5 — Test data
+
+The "New" button opens a blank placeholder until Phase 5. To test the list now, temporarily
+add `addCountdown` to the `useCountdowns()` destructure and put this button in the empty state:
+
+```tsx
+<Button
+  variant="outline"
+  onPress={() => {
+    addCountdown({
+      title: "In 2 minutes",
+      targetDate: new Date(Date.now() + 120_000).toISOString(),
+    });
+    addCountdown({
+      title: "Vacation",
+      targetDate: new Date(Date.now() + 10 * 86_400_000).toISOString(),
+    });
+    addCountdown({
+      title: "Already over",
+      targetDate: new Date(Date.now() - 60_000).toISOString(),
+    });
+  }}
+>
+  <Text>Add test data</Text>
+</Button>
+```
+
+Remove it once the create form works.
+
+**Checkpoint:** Tap the test button. You should see:
+
+- "Vacation" in Upcoming at about `10:00:00`.
+- "In 2 minutes" above it at `00:00:02`.
+- "Already over" in Past, faded.
+
+After two minutes, "In 2 minutes" moves to Past.
 Commit: `feat: add countdown list screen`.
 
 ---
@@ -871,54 +1121,124 @@ Commit: `feat: add countdown list screen`.
 
 ### Step 5.1 — `CountdownForm` component
 
-`src/components/countdown-form.tsx`
+`src/components/countdown-form.tsx`:
 
-Props:
+```tsx
+import DateTimePicker from "@react-native-community/datetimepicker";
+import { useState } from "react";
+import { ScrollView, View } from "react-native";
 
-```ts
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Text } from "@/components/ui/text";
+import type { CountdownInput } from "@/types/countdown";
+
+const DAY = 86_400_000;
+
 type CountdownFormProps = {
   initialValues?: CountdownInput;
   submitLabel: string;
   onSubmit: (input: CountdownInput) => void;
 };
+
+type FormErrors = {
+  title?: string;
+  date?: string;
+};
+
+export function CountdownForm({
+  initialValues,
+  submitLabel,
+  onSubmit,
+}: CountdownFormProps) {
+  const [title, setTitle] = useState(initialValues?.title ?? "");
+  const [date, setDate] = useState(() =>
+    initialValues
+      ? new Date(initialValues.targetDate)
+      : new Date(Date.now() + DAY),
+  );
+  const [errors, setErrors] = useState<FormErrors>({});
+
+  const handleSubmit = () => {
+    const targetDate = new Date(date);
+    targetDate.setSeconds(0, 0);
+
+    const nextErrors: FormErrors = {};
+    if (!title.trim()) {
+      nextErrors.title = "Give your countdown a name.";
+    }
+    if (targetDate.getTime() <= Date.now()) {
+      nextErrors.date = "Pick a date and time in the future.";
+    }
+
+    setErrors(nextErrors);
+    if (nextErrors.title || nextErrors.date) return;
+
+    onSubmit({ title: title.trim(), targetDate: targetDate.toISOString() });
+  };
+
+  return (
+    <ScrollView
+      contentInsetAdjustmentBehavior="automatic"
+      keyboardShouldPersistTaps="handled"
+      contentContainerClassName="w-full max-w-2xl self-center gap-6 p-4"
+    >
+      <View className="gap-2">
+        <Label nativeID="title-label">Title</Label>
+        <Input
+          aria-labelledby="title-label"
+          value={title}
+          onChangeText={setTitle}
+          placeholder="Vacation, birthday, launch day…"
+          autoFocus={!initialValues}
+          maxLength={60}
+          returnKeyType="done"
+        />
+        {errors.title && (
+          <Text className="text-sm text-destructive">{errors.title}</Text>
+        )}
+      </View>
+
+      <View className="gap-2">
+        <Label>Date and time</Label>
+        <DateTimePicker
+          value={date}
+          mode="datetime"
+          display="inline"
+          minimumDate={new Date()}
+          onValueChange={(_event, selected) => selected && setDate(selected)}
+        />
+        {errors.date && (
+          <Text className="text-sm text-destructive">{errors.date}</Text>
+        )}
+      </View>
+
+      <Button onPress={handleSubmit}>
+        <Text>{submitLabel}</Text>
+      </Button>
+    </ScrollView>
+  );
+}
 ```
 
-Build it:
+**How it works:**
 
-1. Local state: `title` (string) and `date` (`Date`). Default the date to one day from now,
-   or `new Date(initialValues.targetDate)` when editing.
-2. Title field: `Label` + `Input` (`autoFocus`, `returnKeyType="done"`, `maxLength={60}`).
-3. Date field: `Label` + the picker:
-
-   ```tsx
-   import DateTimePicker from "@react-native-community/datetimepicker";
-
-   <DateTimePicker
-     value={date}
-     mode="datetime"
-     display="inline"
-     minimumDate={new Date()}
-     onValueChange={(_event, selected) => selected && setDate(selected)}
-   />;
-   ```
-
-   > `onChange` is deprecated in datetimepicker v9. Use `onValueChange`.
-
-4. Validation before submitting:
-   - `title.trim()` must not be empty.
-   - `date` must be in the future.
-   - Show the error under the field in `text-destructive`.
-5. On submit, **normalize seconds to zero** so countdowns end exactly on a minute boundary
-   (this matches `useNow`'s ticks):
-
-   ```ts
-   const normalized = new Date(date);
-   normalized.setSeconds(0, 0);
-   onSubmit({ title: title.trim(), targetDate: normalized.toISOString() });
-   ```
-
-6. Wrap the form in a `ScrollView` with `keyboardShouldPersistTaps="handled"` and
-   `contentInsetAdjustmentBehavior="automatic"`.
+- **One form, two screens.** The form doesn't know whether it's creating or editing. It takes
+  `initialValues`, a `submitLabel`, and an `onSubmit` callback, and the screen decides what
+  saving means.
+- **`useState(() => ...)`** with a function computes the default date only once, on the first
+  render, instead of every render.
+- **Seconds are zeroed before validating.** Countdowns then end exactly on a minute boundary,
+  which matches `useNow`'s ticks. Validating the normalized date catches the case where the
+  picked minute has already started.
+- **Errors show only after pressing submit**, so the user isn't scolded while still typing.
+- **`onValueChange`**: `onChange` is deprecated in datetimepicker v9.
+- **`autoFocus={!initialValues}`** opens the keyboard when creating, but not when editing,
+  where the user is more likely changing the date.
+- **`keyboardShouldPersistTaps="handled"`** lets the first tap on the button submit, instead
+  of only dismissing the keyboard.
+- **`nativeID` + `aria-labelledby`** link the label to the input for VoiceOver.
 
 ### Step 5.2 — Create screen
 
@@ -952,12 +1272,56 @@ export default function NewCountdownScreen() {
 
 ### Step 5.3 — Edit screen
 
-`src/app/countdown/[id]/edit.tsx`
+`src/app/countdown/[id]/edit.tsx`:
 
-1. `const { id } = useLocalSearchParams<{ id: string }>();`
-2. `const countdown = useCountdown(id);`. If it's missing, render a "not found" message.
-3. Render `CountdownForm` with `initialValues={{ title, targetDate }}` and `submitLabel="Save"`.
-4. On submit: `updateCountdown(id, input)`, haptic, `router.back()`.
+```tsx
+import * as Haptics from "expo-haptics";
+import { useLocalSearchParams, useRouter } from "expo-router";
+import { View } from "react-native";
+
+import { CountdownForm } from "@/components/countdown-form";
+import { Text } from "@/components/ui/text";
+import { useCountdown, useCountdowns } from "@/context/countdowns";
+
+export default function EditCountdownScreen() {
+  const { id } = useLocalSearchParams<{ id: string }>();
+  const router = useRouter();
+  const countdown = useCountdown(id);
+  const { updateCountdown } = useCountdowns();
+
+  if (!countdown) {
+    return (
+      <View className="flex-1 items-center justify-center p-6">
+        <Text className="text-muted-foreground">
+          This countdown no longer exists.
+        </Text>
+      </View>
+    );
+  }
+
+  return (
+    <CountdownForm
+      initialValues={{
+        title: countdown.title,
+        targetDate: countdown.targetDate,
+      }}
+      submitLabel="Save"
+      onSubmit={(input) => {
+        updateCountdown(countdown.id, input);
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        router.back();
+      }}
+    />
+  );
+}
+```
+
+**How it works:**
+
+- **`useLocalSearchParams`** reads `[id]` from the URL. `/countdown/abc123/edit` gives `id = "abc123"`.
+- **All hooks run before the early return.** React requires hooks to run in the same order on
+  every render, so the `if (!countdown)` check comes after them.
+- **The "not found" state** covers a stale link, or a countdown deleted while this screen was open.
 
 **Edge case:** Editing a Past countdown. The form's "must be in the future" rule forces the user
 to pick a new date, so saving moves it back to Upcoming. That's the intended behavior.
@@ -974,64 +1338,134 @@ Commit: `feat: add create and edit forms`.
 
 ### Step 6.1 — Detail screen
 
-`src/app/countdown/[id]/index.tsx`
+`src/app/countdown/[id]/index.tsx`. This is the complete screen, including the delete
+dialog explained in Step 6.2:
 
-1. Read `id`, get `countdown` with `useCountdown(id)`, and call `const now = useNow();`.
-2. If `countdown` is missing, return `null`. This briefly happens right after a delete.
-3. Layout, top to bottom:
-   - Title (`text-3xl font-bold`)
-   - `<CountdownDisplay size="lg" />` for upcoming, or "Ended" with the date for past
-   - Target date via `formatTargetDate`
-   - Buttons: **Edit** (`variant="outline"`, links to `/countdown/${id}/edit`) and **Delete**
-     (`variant="destructive"`)
+```tsx
+import * as Haptics from "expo-haptics";
+import { Link, useLocalSearchParams, useRouter } from "expo-router";
+import { ScrollView, View } from "react-native";
 
-This screen is meant to grow later (notes, progress since creation, etc.), so keep each
-section as its own small block.
+import { CountdownDisplay } from "@/components/countdown-display";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
+import { Button } from "@/components/ui/button";
+import { Text } from "@/components/ui/text";
+import { useCountdown, useCountdowns } from "@/context/countdowns";
+import { useNow } from "@/hooks/use-now";
+import { formatTargetDate, isPast } from "@/lib/time";
 
-**iPad:** Wrap the content in `w-full max-w-2xl self-center` like the list. Use NativeWind
-breakpoints to make the countdown bigger on wide screens, e.g. `text-6xl md:text-8xl` in
-`CountdownDisplay`'s `lg` size.
+export default function CountdownDetailScreen() {
+  const { id } = useLocalSearchParams<{ id: string }>();
+  const router = useRouter();
+  const now = useNow();
+  const countdown = useCountdown(id);
+  const { removeCountdown } = useCountdowns();
+
+  if (!countdown) return null;
+
+  const ended = isPast(countdown.targetDate, now);
+
+  const handleDelete = () => {
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+    router.back();
+    removeCountdown(countdown.id);
+  };
+
+  return (
+    <ScrollView
+      contentInsetAdjustmentBehavior="automatic"
+      contentContainerClassName="w-full max-w-2xl self-center gap-8 p-6"
+    >
+      <View className="gap-2">
+        <Text className="text-3xl font-bold">{countdown.title}</Text>
+        <Text className="text-muted-foreground">
+          {formatTargetDate(countdown.targetDate)}
+        </Text>
+      </View>
+
+      <View className="items-center py-6">
+        {ended ? (
+          <Text className="text-4xl font-bold text-muted-foreground">Ended</Text>
+        ) : (
+          <CountdownDisplay
+            targetDate={countdown.targetDate}
+            now={now}
+            size="lg"
+          />
+        )}
+      </View>
+
+      <View className="gap-3">
+        <Link
+          href={{ pathname: "/countdown/[id]/edit", params: { id: countdown.id } }}
+          asChild
+        >
+          <Button variant="outline">
+            <Text>Edit</Text>
+          </Button>
+        </Link>
+
+        <AlertDialog>
+          <AlertDialogTrigger asChild>
+            <Button variant="destructive">
+              <Text>Delete</Text>
+            </Button>
+          </AlertDialogTrigger>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Delete this countdown?</AlertDialogTitle>
+              <AlertDialogDescription>
+                {`"${countdown.title}" will be removed. This can't be undone.`}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>
+                <Text>Cancel</Text>
+              </AlertDialogCancel>
+              <AlertDialogAction onPress={handleDelete}>
+                <Text>Delete</Text>
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </View>
+    </ScrollView>
+  );
+}
+```
+
+**How it works:**
+
+- **`if (!countdown) return null`** covers the moment right after a delete, before the screen
+  has finished leaving.
+- **The screen has its own `useNow()`**, so the big display ticks while you're looking at it.
+- **Sections are separate `View` blocks** (header, display, actions). This screen is meant to
+  grow later (notes, progress since creation, etc.), so new blocks slot in easily.
+- **`max-w-2xl self-center`** caps the width on iPad. `CountdownDisplay`'s `md:text-8xl`
+  makes the numbers bigger on wide windows.
 
 **Why breakpoints, not "is this an iPad?":** In Split View an iPad window can be as narrow as
 an iPhone. NativeWind's `sm:`/`md:`/`lg:` prefixes respond to the **window** width, so the
 layout adapts correctly when the app is resized. If you need the width in JavaScript, use
 `useWindowDimensions()`, not a device-type check.
 
-### Step 6.2 — Delete confirmation with `AlertDialog`
+### Step 6.2 — Understand the delete flow
 
-```tsx
-<AlertDialog>
-  <AlertDialogTrigger asChild>
-    <Button variant="destructive">
-      <Text>Delete</Text>
-    </Button>
-  </AlertDialogTrigger>
-  <AlertDialogContent>
-    <AlertDialogHeader>
-      <AlertDialogTitle>Delete this countdown?</AlertDialogTitle>
-      <AlertDialogDescription>This can't be undone.</AlertDialogDescription>
-    </AlertDialogHeader>
-    <AlertDialogFooter>
-      <AlertDialogCancel>
-        <Text>Cancel</Text>
-      </AlertDialogCancel>
-      <AlertDialogAction onPress={handleDelete}>
-        <Text>Delete</Text>
-      </AlertDialogAction>
-    </AlertDialogFooter>
-  </AlertDialogContent>
-</AlertDialog>
-```
+The `AlertDialog` and `handleDelete` are already in the file above. Here's what they do:
 
-`handleDelete`:
-
-```ts
-const handleDelete = () => {
-  Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-  router.back();
-  removeCountdown(id);
-};
-```
+- **`AlertDialogTrigger asChild`** turns the Delete button into the thing that opens the dialog.
+  `AlertDialogCancel` closes it, and `AlertDialogAction` runs `handleDelete` and then closes it.
+- **The haptic** gives a warning buzz so deleting feels deliberate.
 
 **Why navigate first:** If you remove first, the screen re-renders with no countdown for a
 frame before leaving. The `return null` guard covers it either way.
@@ -1049,10 +1483,10 @@ Commit: `feat: add detail screen and delete`.
 - **Dark mode:** Toggle `Cmd+Shift+A` in the simulator on every screen. Replace any hardcoded colors
   with theme classes (`bg-background`, `text-foreground`, `text-muted-foreground`, `border-border`).
 - **Headers:** Confirm no content is hidden under the transparent header on any screen.
-- **Accessibility:** Give each card an `accessibilityLabel` such as
-  `"Vacation, 10 days 14 hours 13 minutes remaining"`. Screen readers shouldn't read out `10:14:13`.
-- **Splash screen:** Optionally keep the splash visible until `isLoaded` with
-  `expo-splash-screen`'s `preventAutoHideAsync()` and `hideAsync()`.
+- **Accessibility:** Screen readers would announce `10:14:13` as a time of day. Give each
+  card a spoken label instead (see the code below).
+- **Splash screen (optional):** Keep the splash visible until saved data has loaded, so the
+  first frame is the real list (see the code below).
 - **App icon and name:** Replace `assets/images/icon.png` and `splash-icon.png`. Set
   `"name": "Timeout"` in `app.json`.
 - **Long titles:** Test a 60-character title on the card and detail screen (`numberOfLines`).
@@ -1062,6 +1496,59 @@ Commit: `feat: add detail screen and delete`.
   - the create and edit modals appear as centered sheets
   - the inline date picker fits in the narrowest Split View width
   - nothing is clipped or stretched
+
+### Step 7.1 — Accessibility label
+
+Add this to `src/lib/time.ts`:
+
+```ts
+export function describeTimeRemaining(targetDate: string, now: number) {
+  const { days, hours, minutes, isPast } = getTimeRemaining(targetDate, now);
+  if (isPast) return "Ended";
+
+  const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
+  return `${plural(days, "day")}, ${plural(hours, "hour")}, ${plural(minutes, "minute")} remaining`;
+}
+```
+
+In `src/components/countdown-card.tsx`, import `describeTimeRemaining` and replace the
+`<Pressable>` opening tag with:
+
+```tsx
+<Pressable
+  className="active:opacity-70"
+  accessibilityRole="button"
+  accessibilityLabel={`${countdown.title}, ${describeTimeRemaining(countdown.targetDate, now)}`}
+>
+```
+
+Test it with the simulator's Accessibility Inspector (Xcode → Open Developer Tool →
+Accessibility Inspector).
+
+### Step 7.2 — Hide the splash after loading (optional)
+
+In `src/app/_layout.tsx`, add this at the top level, outside the component:
+
+```tsx
+import * as SplashScreen from "expo-splash-screen";
+
+SplashScreen.preventAutoHideAsync();
+```
+
+In `src/app/index.tsx`, hide the splash once data has loaded:
+
+```tsx
+import * as SplashScreen from "expo-splash-screen";
+import { useEffect } from "react";
+
+// inside HomeScreen, after useCountdowns():
+useEffect(() => {
+  if (isLoaded) SplashScreen.hideAsync();
+}, [isLoaded]);
+```
+
+**Why:** Without this, the splash hides immediately, and there's a brief blank frame while
+AsyncStorage loads.
 
 Commit: `chore: polish`.
 
