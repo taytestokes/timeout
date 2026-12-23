@@ -1048,7 +1048,9 @@ export default function HomeScreen() {
               {section.title}
             </Text>
           )}
-          renderItem={({ item }) => <CountdownCard countdown={item} now={now} />}
+          renderItem={({ item }) => (
+            <CountdownCard countdown={item} now={now} />
+          )}
         />
       )}
     </>
@@ -1395,7 +1397,9 @@ export default function CountdownDetailScreen() {
 
       <View className="items-center py-6">
         {ended ? (
-          <Text className="text-4xl font-bold text-muted-foreground">Ended</Text>
+          <Text className="text-4xl font-bold text-muted-foreground">
+            Ended
+          </Text>
         ) : (
           <CountdownDisplay
             targetDate={countdown.targetDate}
@@ -1407,7 +1411,10 @@ export default function CountdownDetailScreen() {
 
       <View className="gap-3">
         <Link
-          href={{ pathname: "/countdown/[id]/edit", params: { id: countdown.id } }}
+          href={{
+            pathname: "/countdown/[id]/edit",
+            params: { id: countdown.id },
+          }}
           asChild
         >
           <Button variant="outline">
@@ -1506,7 +1513,8 @@ export function describeTimeRemaining(targetDate: string, now: number) {
   const { days, hours, minutes, isPast } = getTimeRemaining(targetDate, now);
   if (isPast) return "Ended";
 
-  const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
+  const plural = (n: number, unit: string) =>
+    `${n} ${unit}${n === 1 ? "" : "s"}`;
   return `${plural(days, "day")}, ${plural(hours, "hour")}, ${plural(minutes, "minute")} remaining`;
 }
 ```
@@ -1589,6 +1597,1538 @@ npx eas-cli@latest build:configure
 npx eas-cli@latest build --platform ios
 npx eas-cli@latest submit --platform ios
 ```
+
+---
+
+# Phase 9 — Celebrate finished countdowns
+
+**Goal:** Past countdowns show a 🎉 button on the card instead of "Ended", and the detail
+screen shows whether the countdown has been celebrated. Tapping it opens a
+celebration modal with a big 🎉, a congratulations message, and confetti shooting from the
+bottom corners. Closing the modal marks the countdown as celebrated, and the button becomes
+a ✓ checkmark. On the card, the button itself is just 🎉.
+
+**How it fits together:**
+
+- A new optional `celebratedAt` field on `Countdown` records when it was celebrated.
+- A new route, `countdown/[id]/done`, is shown as a **transparent modal**. The screen
+  behind stays visible under a dimmed backdrop, and the confetti can cover the whole screen.
+- A reusable `<Confetti />` component built with Reanimated, with no new packages.
+- The card's 🎉 button opens the celebration modal. The detail screen shows the celebration
+  status, with a **Celebrate** button that shoots confetti right on that screen.
+
+### Step 9.1 — Add `celebratedAt` to the type
+
+`src/types/countdown.ts`:
+
+```ts
+export type Countdown = {
+  id: string;
+  title: string;
+  targetDate: string; // ISO 8601
+  createdAt: string;
+  updatedAt: string;
+  celebratedAt?: string; // ISO 8601, set when the user closes the celebration
+};
+
+export type CountdownInput = Pick<Countdown, "title" | "targetDate">;
+```
+
+**Why optional:** Countdowns already saved on your device don't have this field. Making it
+optional means old data still loads fine, with no migration needed (`undefined` = not celebrated).
+
+### Step 9.2 — Add a `celebrate` action to the provider
+
+`src/context/countdowns.tsx` (complete file):
+
+```tsx
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useReducer,
+  type PropsWithChildren,
+} from "react";
+
+import { createId } from "@/lib/id";
+import { loadCountdowns, saveCountdowns } from "@/lib/storage";
+import type { Countdown, CountdownInput } from "@/types/countdown";
+
+type State = {
+  countdowns: Countdown[];
+  isLoaded: boolean;
+};
+
+type Action =
+  | { type: "hydrate"; countdowns: Countdown[] }
+  | { type: "add"; countdown: Countdown }
+  | { type: "update"; id: string; input: CountdownInput; updatedAt: string }
+  | { type: "celebrate"; id: string; celebratedAt: string }
+  | { type: "remove"; id: string };
+
+function reducer(state: State, action: Action): State {
+  switch (action.type) {
+    case "hydrate":
+      return { countdowns: action.countdowns, isLoaded: true };
+    case "add":
+      return { ...state, countdowns: [...state.countdowns, action.countdown] };
+    case "update":
+      return {
+        ...state,
+        countdowns: state.countdowns.map((c) =>
+          c.id === action.id
+            ? {
+                ...c,
+                ...action.input,
+                updatedAt: action.updatedAt,
+                celebratedAt:
+                  c.targetDate === action.input.targetDate
+                    ? c.celebratedAt
+                    : undefined,
+              }
+            : c,
+        ),
+      };
+    case "celebrate":
+      return {
+        ...state,
+        countdowns: state.countdowns.map((c) =>
+          c.id === action.id ? { ...c, celebratedAt: action.celebratedAt } : c,
+        ),
+      };
+    case "remove":
+      return {
+        ...state,
+        countdowns: state.countdowns.filter((c) => c.id !== action.id),
+      };
+  }
+}
+
+type CountdownsContextValue = {
+  countdowns: Countdown[];
+  isLoaded: boolean;
+  addCountdown: (input: CountdownInput) => Countdown;
+  updateCountdown: (id: string, input: CountdownInput) => void;
+  celebrateCountdown: (id: string) => void;
+  removeCountdown: (id: string) => void;
+};
+
+const CountdownsContext = createContext<CountdownsContextValue | null>(null);
+
+export function CountdownsProvider({ children }: PropsWithChildren) {
+  const [state, dispatch] = useReducer(reducer, {
+    countdowns: [],
+    isLoaded: false,
+  });
+
+  useEffect(() => {
+    loadCountdowns().then((countdowns) =>
+      dispatch({ type: "hydrate", countdowns }),
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!state.isLoaded) return;
+    saveCountdowns(state.countdowns);
+  }, [state.countdowns, state.isLoaded]);
+
+  const addCountdown = (input: CountdownInput) => {
+    const timestamp = new Date().toISOString();
+    const countdown: Countdown = {
+      id: createId(),
+      ...input,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    };
+    dispatch({ type: "add", countdown });
+    return countdown;
+  };
+
+  const updateCountdown = (id: string, input: CountdownInput) => {
+    dispatch({
+      type: "update",
+      id,
+      input,
+      updatedAt: new Date().toISOString(),
+    });
+  };
+
+  const celebrateCountdown = (id: string) => {
+    dispatch({ type: "celebrate", id, celebratedAt: new Date().toISOString() });
+  };
+
+  const removeCountdown = (id: string) => {
+    dispatch({ type: "remove", id });
+  };
+
+  return (
+    <CountdownsContext.Provider
+      value={{
+        countdowns: state.countdowns,
+        isLoaded: state.isLoaded,
+        addCountdown,
+        updateCountdown,
+        celebrateCountdown,
+        removeCountdown,
+      }}
+    >
+      {children}
+    </CountdownsContext.Provider>
+  );
+}
+
+export function useCountdowns() {
+  const context = useContext(CountdownsContext);
+  if (!context) {
+    throw new Error("useCountdowns must be used inside CountdownsProvider");
+  }
+  return context;
+}
+
+export function useCountdown(id: string) {
+  return useCountdowns().countdowns.find((c) => c.id === id);
+}
+```
+
+**What changed:**
+
+- **A new `celebrate` action and `celebrateCountdown` function.** As before, the timestamp is
+  created outside the reducer, so the reducer stays pure.
+- **`update` clears `celebratedAt` when the date changes.** If you edit a celebrated countdown
+  to a new future date, it's a fresh countdown, and you'll get to celebrate it again.
+  Changing only the title keeps the celebration.
+- **Nothing else needs to change for saving.** The existing save effect writes the new field automatically.
+
+### Step 9.3 — Register the route
+
+In `src/app/_layout.tsx`, add this screen inside `<Stack>`:
+
+```tsx
+<Stack.Screen
+  name="countdown/[id]/done"
+  options={{
+    presentation: "transparentModal",
+    animation: "fade",
+    headerShown: false,
+  }}
+/>
+```
+
+**Why `transparentModal`:** A normal modal slides up an opaque sheet. A transparent modal
+leaves the previous screen visible, so the celebration can dim the background and fill the
+whole screen with confetti. `animation: "fade"` fades the backdrop in instead of sliding it.
+
+Then create a placeholder `src/app/countdown/[id]/done.tsx` (it's replaced in Step 9.5). Metro
+regenerates the typed route list when it sees a new route file, so keep `npx expo start`
+running. Otherwise, the links to `/countdown/[id]/done` in later steps show a TypeScript error:
+
+```tsx
+export default function Placeholder() {
+  return null;
+}
+```
+
+### Step 9.4 — The confetti component
+
+`src/components/confetti.tsx`:
+
+```tsx
+import { useEffect, useState } from "react";
+import { StyleSheet, useWindowDimensions, View } from "react-native";
+import Animated, {
+  Easing,
+  Extrapolation,
+  interpolate,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withTiming,
+  type SharedValue,
+} from "react-native-reanimated";
+
+const PIECE_COUNT = 70;
+const DURATION_S = 2.6;
+const GRAVITY = 1500; // px per second²
+const COLORS = [
+  "#f43f5e",
+  "#f59e0b",
+  "#10b981",
+  "#3b82f6",
+  "#8b5cf6",
+  "#ec4899",
+];
+
+type Piece = {
+  id: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  delay: number;
+  spin: number;
+  flip: number;
+  width: number;
+  height: number;
+  color: string;
+};
+
+function createPieces(width: number, height: number): Piece[] {
+  return Array.from({ length: PIECE_COUNT }, (_, id) => {
+    const fromLeft = id % 2 === 0;
+    const angle = ((62 + Math.random() * 22) * Math.PI) / 180;
+    const speed = 1100 + Math.random() * 700;
+
+    return {
+      id,
+      x: fromLeft ? 0 : width,
+      y: height,
+      vx: Math.cos(angle) * speed * (fromLeft ? 1 : -1),
+      vy: -Math.sin(angle) * speed,
+      delay: Math.random() * 0.2,
+      spin: (Math.random() - 0.5) * 900,
+      flip: 360 + Math.random() * 720,
+      width: 6 + Math.random() * 6,
+      height: 10 + Math.random() * 8,
+      color: COLORS[id % COLORS.length],
+    };
+  });
+}
+
+function ConfettiPiece({
+  piece,
+  progress,
+}: {
+  piece: Piece;
+  progress: SharedValue<number>;
+}) {
+  const animatedStyle = useAnimatedStyle(() => {
+    const t = Math.max(0, progress.get() * DURATION_S - piece.delay);
+
+    return {
+      opacity: interpolate(
+        progress.get(),
+        [0.75, 1],
+        [1, 0],
+        Extrapolation.CLAMP,
+      ),
+      transform: [
+        { perspective: 600 },
+        { translateX: piece.vx * t },
+        { translateY: piece.vy * t + 0.5 * GRAVITY * t * t },
+        { rotate: `${piece.spin * t}deg` },
+        { rotateX: `${piece.flip * t}deg` },
+      ],
+    };
+  });
+
+  return (
+    <Animated.View
+      style={[
+        {
+          position: "absolute",
+          left: piece.x,
+          top: piece.y,
+          width: piece.width,
+          height: piece.height,
+          borderRadius: 2,
+          backgroundColor: piece.color,
+        },
+        animatedStyle,
+      ]}
+    />
+  );
+}
+
+export function Confetti() {
+  const { width, height } = useWindowDimensions();
+  const reduceMotion = useReducedMotion();
+  const [pieces] = useState(() => createPieces(width, height));
+  const progress = useSharedValue(0);
+
+  useEffect(() => {
+    if (reduceMotion) return;
+    progress.set(
+      withTiming(1, { duration: DURATION_S * 1000, easing: Easing.linear }),
+    );
+  }, [progress, reduceMotion]);
+
+  if (reduceMotion) return null;
+
+  return (
+    <View style={styles.container}>
+      {pieces.map((piece) => (
+        <ConfettiPiece key={piece.id} piece={piece} progress={progress} />
+      ))}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    position: "absolute",
+    inset: 0,
+    pointerEvents: "none",
+  },
+});
+```
+
+**How it works:**
+
+- **Two cannons:** Even-numbered pieces start at the bottom-left corner and odd ones at the
+  bottom-right. Each gets a random launch angle (62°–84°, aimed up and inward) and speed.
+- **Real projectile physics:** Position is `velocity × t + ½ × gravity × t²`, the same formula
+  as a thrown ball. Pieces shoot up, slow down, peak, and fall back down. You can tune the feel
+  with `GRAVITY`, `speed` and `DURATION_S`.
+- **One shared clock:** A single `progress` value animates from 0 to 1 on the UI thread. Every
+  piece computes its own position from it in `useAnimatedStyle`, so 70 pieces cost one animation
+  rather than 70.
+- **`delay`** staggers launches slightly so it reads as a burst, not a single block.
+- **`rotate` + `rotateX` with `perspective`** spin the pieces and flip them in 3D, like real
+  paper catching light.
+- **The fade** starts at 75% progress, so pieces still on screen disappear smoothly.
+- **Pieces are generated once** in a `useState` initializer, so random values don't change on re-render.
+- **`useReducedMotion()`** skips the confetti for users with Reduce Motion turned on in iOS
+  settings. The celebration still works, just without the animation.
+- **`pointerEvents: "none"`** means confetti never blocks taps on the Close button.
+
+### Step 9.5 — The celebration screen
+
+`src/app/countdown/[id]/done.tsx`:
+
+```tsx
+import * as Haptics from "expo-haptics";
+import { useLocalSearchParams, useRouter } from "expo-router";
+import { useEffect } from "react";
+import { Pressable, View } from "react-native";
+
+import { Confetti } from "@/components/confetti";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Text } from "@/components/ui/text";
+import { useCountdown, useCountdowns } from "@/context/countdowns";
+
+export default function CelebrationScreen() {
+  const { id } = useLocalSearchParams<{ id: string }>();
+  const router = useRouter();
+  const countdown = useCountdown(id);
+  const { celebrateCountdown } = useCountdowns();
+
+  useEffect(() => {
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+  }, []);
+
+  const handleClose = () => {
+    celebrateCountdown(id);
+    router.back();
+  };
+
+  return (
+    <View className="flex-1 items-center justify-center p-6">
+      <Pressable
+        accessibilityLabel="Close celebration"
+        onPress={handleClose}
+        className="absolute inset-0 bg-black/50"
+      />
+
+      {countdown && (
+        <Card className="w-full max-w-sm items-center gap-3 px-6 py-8">
+          <Text className="text-8xl" style={{ lineHeight: 120 }}>
+            🎉
+          </Text>
+          <Text className="text-center text-2xl font-bold">
+            Congratulations!
+          </Text>
+          <Text className="text-center text-muted-foreground">
+            You completed the countdown to{" "}
+            <Text className="font-semibold text-foreground">
+              {countdown.title}
+            </Text>
+            .
+          </Text>
+          <Button className="mt-4 w-full" onPress={handleClose}>
+            <Text>Close</Text>
+          </Button>
+        </Card>
+      )}
+
+      <Confetti />
+    </View>
+  );
+}
+```
+
+**How it works:**
+
+- **Layering:** Three layers stack in the order they're written. The dimmed backdrop is at
+  the bottom, the card is in the middle, and the confetti is on top. Tapping the backdrop or
+  **Close** both run `handleClose`.
+- **Marked on close, not on open.** The card behind the modal stays a Done button while you
+  celebrate, then switches to ✓ as the modal fades away.
+- **`lineHeight: 120`** on the emoji: `text-8xl` sets a tight line height that would clip the
+  top of the 🎉. The explicit line height gives it room.
+- **`max-w-sm`** keeps the card compact on iPad.
+- **`{countdown && ...}`:** If the countdown was deleted (or the link is stale), you just see
+  the backdrop, and a tap closes it.
+
+### Step 9.6 — Done button on the card
+
+`src/components/countdown-card.tsx` (complete file):
+
+```tsx
+import { Link } from "expo-router";
+import { Pressable, View } from "react-native";
+
+import { CountdownDisplay } from "@/components/countdown-display";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Text } from "@/components/ui/text";
+import { formatTargetDate, isPast } from "@/lib/time";
+import { cn } from "@/lib/utils";
+import type { Countdown } from "@/types/countdown";
+
+type CountdownCardProps = {
+  countdown: Countdown;
+  now: number;
+};
+
+export function CountdownCard({ countdown, now }: CountdownCardProps) {
+  const ended = isPast(countdown.targetDate, now);
+  const celebrated = ended && Boolean(countdown.celebratedAt);
+
+  return (
+    <Link
+      href={{ pathname: "/countdown/[id]", params: { id: countdown.id } }}
+      asChild
+    >
+      <Pressable className="active:opacity-70">
+        <Card
+          className={cn(
+            "flex-row items-center gap-4 py-4",
+            celebrated && "opacity-60",
+          )}
+        >
+          <CardHeader className="flex-1 pr-0">
+            <CardTitle numberOfLines={1}>{countdown.title}</CardTitle>
+            <CardDescription>
+              {formatTargetDate(countdown.targetDate)}
+            </CardDescription>
+          </CardHeader>
+
+          <View className="pr-6">
+            {!ended ? (
+              <CountdownDisplay targetDate={countdown.targetDate} now={now} />
+            ) : celebrated ? (
+              <Text
+                accessibilityLabel="Celebrated"
+                className="w-10 text-center text-xl text-muted-foreground"
+              >
+                ✓
+              </Text>
+            ) : (
+              <Link
+                href={{
+                  pathname: "/countdown/[id]/done",
+                  params: { id: countdown.id },
+                }}
+                asChild
+              >
+                <Button
+                  size="icon"
+                  variant="secondary"
+                  accessibilityLabel="Celebrate"
+                >
+                  <Text className="text-xl">🎉</Text>
+                </Button>
+              </Link>
+            )}
+          </View>
+        </Card>
+      </Pressable>
+    </Link>
+  );
+}
+```
+
+**How it works:**
+
+- **Three states on the right:** the live time (upcoming), a 🎉 button (ended, not
+  celebrated yet), or a muted ✓ (celebrated).
+- **Same width either way:** `size="icon"` makes the button a 40×40 square, and the ✓ uses
+  `w-10` (also 40) so the card doesn't shift when it switches.
+- **`accessibilityLabel`:** Without it, VoiceOver would read "party popper" and "check mark".
+  The labels say what each one means instead.
+- **A button inside a pressable card:** When pressables are nested, the innermost one under
+  your finger handles the tap. Tapping 🎉 opens the celebration, and tapping anywhere
+  else on the card opens the detail screen.
+- **Only celebrated cards fade.** Ended but uncelebrated cards stay at full opacity, which
+  draws the eye to the Done button.
+
+### Step 9.7 — Celebration status on the detail screen
+
+For past countdowns, the detail screen shows the celebration status styled like the modal:
+a big emoji, a heading, and a short message. If it hasn't been celebrated yet, a **Celebrate**
+button marks it as celebrated and shoots confetti right on the detail screen, with no modal.
+
+`src/app/countdown/[id]/index.tsx` (complete file):
+
+```tsx
+import * as Haptics from "expo-haptics";
+import { Link, useLocalSearchParams, useRouter } from "expo-router";
+import { useState } from "react";
+import { ScrollView, View } from "react-native";
+
+import { Confetti } from "@/components/confetti";
+import { CountdownDisplay } from "@/components/countdown-display";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
+import { Button } from "@/components/ui/button";
+import { Text } from "@/components/ui/text";
+import { useCountdown, useCountdowns } from "@/context/countdowns";
+import { useNow } from "@/hooks/use-now";
+import { formatTargetDate, isPast } from "@/lib/time";
+import { cn } from "@/lib/utils";
+
+export default function CountdownDetailScreen() {
+  const { id } = useLocalSearchParams<{ id: string }>();
+  const router = useRouter();
+  const now = useNow();
+  const countdown = useCountdown(id);
+  const { celebrateCountdown, removeCountdown } = useCountdowns();
+  const [showConfetti, setShowConfetti] = useState(false);
+
+  if (!countdown) return null;
+
+  const ended = isPast(countdown.targetDate, now);
+
+  const handleCelebrate = () => {
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    celebrateCountdown(countdown.id);
+    setShowConfetti(true);
+  };
+
+  const handleDelete = () => {
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+    router.back();
+    removeCountdown(countdown.id);
+  };
+
+  return (
+    <View className="flex-1">
+      <ScrollView
+        contentInsetAdjustmentBehavior="automatic"
+        contentContainerClassName="w-full max-w-2xl self-center gap-8 p-6"
+      >
+        <View className="gap-2">
+          <Text className="text-3xl font-bold">{countdown.title}</Text>
+          <Text className="text-muted-foreground">
+            {formatTargetDate(countdown.targetDate)}
+          </Text>
+        </View>
+
+        <View className="items-center py-6">
+          {ended ? (
+            <View className="items-center gap-3 self-stretch">
+              <Text
+                className={cn(
+                  "text-8xl",
+                  !countdown.celebratedAt && "opacity-40",
+                )}
+                style={{ lineHeight: 120 }}
+              >
+                {countdown.celebratedAt ? "🎉" : "🏁"}
+              </Text>
+              <Text className="text-center text-2xl font-bold">
+                {countdown.celebratedAt ? "Celebrated!" : "You made it!"}
+              </Text>
+              {countdown.celebratedAt ? (
+                <Text className="text-center text-muted-foreground">
+                  {`You celebrated finishing this countdown on ${formatTargetDate(countdown.celebratedAt)}.`}
+                </Text>
+              ) : (
+                <Button
+                  variant="success"
+                  className="mt-2 self-stretch"
+                  onPress={handleCelebrate}
+                >
+                  <Text>Celebrate 🎉</Text>
+                </Button>
+              )}
+            </View>
+          ) : (
+            <CountdownDisplay
+              targetDate={countdown.targetDate}
+              now={now}
+              size="lg"
+            />
+          )}
+        </View>
+
+        <View className="gap-3">
+          <Link
+            href={{
+              pathname: "/countdown/[id]/edit",
+              params: { id: countdown.id },
+            }}
+            asChild
+          >
+            <Button variant="outline">
+              <Text>Edit</Text>
+            </Button>
+          </Link>
+
+          <AlertDialog>
+            <AlertDialogTrigger asChild>
+              <Button variant="destructive">
+                <Text>Delete</Text>
+              </Button>
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>Delete this countdown?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  {`"${countdown.title}" will be removed. This can't be undone.`}
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>
+                  <Text>Cancel</Text>
+                </AlertDialogCancel>
+                <AlertDialogAction onPress={handleDelete}>
+                  <Text>Delete</Text>
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+        </View>
+      </ScrollView>
+
+      {showConfetti && <Confetti />}
+    </View>
+  );
+}
+```
+
+**How it works:**
+
+- **The same visual language as the modal:** a `text-8xl` emoji with `lineHeight: 120` so it
+  isn't clipped, a bold `text-2xl` heading, and muted, centered text.
+- **Two states:** before celebrating, a faded 🏁 with "You made it!" and a **Celebrate 🎉**
+  button. After, a bright 🎉 with "Celebrated!" and the celebration date.
+- **One tap does three things:** a success haptic, `celebrateCountdown` (saved like any other
+  change), and `setShowConfetti(true)`. Because the countdown is now celebrated, the screen
+  switches to 🎉 "Celebrated!" while the confetti is flying.
+- **The confetti sits outside the `ScrollView`.** The root is now a `View` holding the
+  `ScrollView` plus the confetti layer on top. If the confetti were inside the scroll content,
+  it would be positioned relative to the content and scroll away with it. As a sibling, it
+  covers the whole screen.
+- **`useState` comes before `if (!countdown) return null`**, because hooks must run in the same
+  order on every render.
+- **`showConfetti` is local state, not saved.** The confetti only plays right after tapping.
+  Leaving and coming back shows the calm "Celebrated!" state.
+- **The `Confetti` component is reused unchanged** from Step 9.4, including the Reduce Motion check.
+- **`variant="success"`** is a new button variant, added in Step 9.8. Do that step before
+  pasting this file, or TypeScript will reject the variant.
+- **Full width:** `items-center` on a parent shrinks its children to their content width.
+  `self-stretch` on the status `View` and on the button overrides that, so the button fills
+  the same width as Edit and Delete. All three use the default button size, so they're the
+  same height.
+
+### Step 9.8 — Add a `success` color and button variant
+
+Reusables doesn't ship a "success" color. Because the CLI copied the button's source into
+your project, you can extend it the same way its existing variants work.
+
+**1. Add the color tokens to `global.css`.** In the `:root` block, after `--destructive`:
+
+```css
+--success: 142 76% 36%;
+--success-foreground: 0 0% 100%;
+```
+
+In the `.dark:root` block, after `--destructive`:
+
+```css
+--success: 142 71% 45%;
+--success-foreground: 0 0% 100%;
+```
+
+**2. Expose them to Tailwind in `tailwind.config.js`.** Inside `theme.extend.colors`, next to `destructive`:
+
+```js
+        success: {
+          DEFAULT: "hsl(var(--success))",
+          foreground: "hsl(var(--success-foreground))",
+        },
+```
+
+**3. Add the variant to `src/components/ui/button.tsx`.** In `buttonVariants` → `variant`,
+after `destructive`:
+
+```tsx
+        success: cn(
+          'bg-success active:bg-success/90 dark:bg-success/60 shadow-sm shadow-black/5',
+          Platform.select({ web: 'hover:bg-success/90' })
+        ),
+```
+
+And in `buttonTextVariants` → `variant`, after `destructive`:
+
+```tsx
+        success: 'text-success-foreground',
+```
+
+**How it works:**
+
+- **The same three layers as every Reusables color:** a CSS variable (switches between light
+  and dark), a Tailwind color that reads the variable (`bg-success`, `text-success-foreground`),
+  and a `cva` variant that bundles the classes into `variant="success"`.
+- **It mirrors `destructive`** (same pressed state, dimmed in dark mode, same shadow), so the
+  Celebrate and Delete buttons look like a matching pair in green and red.
+- **The `variant` type updates automatically.** `cva` infers the allowed variants, so
+  TypeScript now accepts `variant="success"` everywhere, with no extra types to write.
+
+Restart Metro with `npx expo start --clear` after editing `tailwind.config.js`, because
+NativeWind only reads the config at startup.
+
+**Checkpoint:**
+
+1. Create a countdown for 1–2 minutes from now and wait for it to move to Past. The card
+   shows a 🎉 button at full opacity.
+2. Tap 🎉. The backdrop fades in, you feel a haptic, confetti bursts from both bottom
+   corners, and the 🎉 card appears.
+3. Tap **Close** (or the backdrop). The card now shows ✓ and is faded.
+4. Reload the app. It still shows ✓, so `celebratedAt` was saved.
+5. Open the celebrated countdown's detail screen. It shows 🎉 "Celebrated!" with today's
+   date. Open an uncelebrated past countdown: it shows a faded 🏁 and a **Celebrate 🎉**
+   button. Tap it. Confetti shoots across the detail screen, the view switches to
+   "Celebrated!", and the countdown's card in the list now shows ✓.
+6. Edit a celebrated countdown to a new future date. It returns to Upcoming, and when it ends
+   again, the 🎉 button is back on its card.
+7. Turn on Settings → Accessibility → Motion → Reduce Motion in the simulator. The
+   celebration opens without confetti.
+8. Check the modal in dark mode and on iPad.
+
+Commit: `feat: celebrate finished countdowns`.
+
+---
+
+# Phase 10 — Priority countdown and footer
+
+**Goal:**
+
+1. Any upcoming countdown can be marked as **the** priority countdown. Only one can be the
+   priority at a time. It appears at the top of the list as a large, centered hero card: the
+   title in big muted text, with a dark pill showing `08 : 12 : 27` overlapping it.
+2. A footer reading "Made for Genesee ❤️" is always pinned to the bottom of the home screen.
+   The list scrolls above it, and the empty state sits above it too.
+
+**Design decisions:**
+
+- **Priority is toggled from the detail screen** with a "Set as priority" button. Setting a
+  new priority automatically removes it from the previous one.
+- **The hero only shows upcoming countdowns.** When a priority countdown ends, it moves to
+  Past like any other countdown, so you can celebrate it, and the hero disappears.
+- **The hero is excluded from the Upcoming section**, so it doesn't appear twice.
+
+### Step 10.1 — Add `isPriority` to the type
+
+`src/types/countdown.ts`:
+
+```ts
+export type Countdown = {
+  id: string;
+  title: string;
+  targetDate: string; // ISO 8601
+  createdAt: string;
+  updatedAt: string;
+  celebratedAt?: string; // ISO 8601, set when the user closes the celebration
+  isPriority?: boolean;
+};
+
+export type CountdownInput = Pick<Countdown, "title" | "targetDate">;
+```
+
+As with `celebratedAt`, it's optional, so existing saved countdowns load unchanged.
+
+### Step 10.2 — Add a `setPriority` action to the provider
+
+`src/context/countdowns.tsx` (complete file):
+
+```tsx
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useReducer,
+  type PropsWithChildren,
+} from "react";
+
+import { createId } from "@/lib/id";
+import { loadCountdowns, saveCountdowns } from "@/lib/storage";
+import type { Countdown, CountdownInput } from "@/types/countdown";
+
+type State = {
+  countdowns: Countdown[];
+  isLoaded: boolean;
+};
+
+type Action =
+  | { type: "hydrate"; countdowns: Countdown[] }
+  | { type: "add"; countdown: Countdown }
+  | { type: "update"; id: string; input: CountdownInput; updatedAt: string }
+  | { type: "celebrate"; id: string; celebratedAt: string }
+  | { type: "setPriority"; id: string; isPriority: boolean }
+  | { type: "remove"; id: string };
+
+function reducer(state: State, action: Action): State {
+  switch (action.type) {
+    case "hydrate":
+      return { countdowns: action.countdowns, isLoaded: true };
+    case "add":
+      return { ...state, countdowns: [...state.countdowns, action.countdown] };
+    case "update":
+      return {
+        ...state,
+        countdowns: state.countdowns.map((c) =>
+          c.id === action.id
+            ? {
+                ...c,
+                ...action.input,
+                updatedAt: action.updatedAt,
+                celebratedAt:
+                  c.targetDate === action.input.targetDate
+                    ? c.celebratedAt
+                    : undefined,
+              }
+            : c,
+        ),
+      };
+    case "celebrate":
+      return {
+        ...state,
+        countdowns: state.countdowns.map((c) =>
+          c.id === action.id ? { ...c, celebratedAt: action.celebratedAt } : c,
+        ),
+      };
+    case "setPriority":
+      return {
+        ...state,
+        countdowns: state.countdowns.map((c) => {
+          if (c.id === action.id)
+            return { ...c, isPriority: action.isPriority };
+          if (action.isPriority && c.isPriority)
+            return { ...c, isPriority: false };
+          return c;
+        }),
+      };
+    case "remove":
+      return {
+        ...state,
+        countdowns: state.countdowns.filter((c) => c.id !== action.id),
+      };
+  }
+}
+
+type CountdownsContextValue = {
+  countdowns: Countdown[];
+  isLoaded: boolean;
+  addCountdown: (input: CountdownInput) => Countdown;
+  updateCountdown: (id: string, input: CountdownInput) => void;
+  celebrateCountdown: (id: string) => void;
+  setPriority: (id: string, isPriority: boolean) => void;
+  removeCountdown: (id: string) => void;
+};
+
+const CountdownsContext = createContext<CountdownsContextValue | null>(null);
+
+export function CountdownsProvider({ children }: PropsWithChildren) {
+  const [state, dispatch] = useReducer(reducer, {
+    countdowns: [],
+    isLoaded: false,
+  });
+
+  useEffect(() => {
+    loadCountdowns().then((countdowns) =>
+      dispatch({ type: "hydrate", countdowns }),
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!state.isLoaded) return;
+    saveCountdowns(state.countdowns);
+  }, [state.countdowns, state.isLoaded]);
+
+  const addCountdown = (input: CountdownInput) => {
+    const timestamp = new Date().toISOString();
+    const countdown: Countdown = {
+      id: createId(),
+      ...input,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    };
+    dispatch({ type: "add", countdown });
+    return countdown;
+  };
+
+  const updateCountdown = (id: string, input: CountdownInput) => {
+    dispatch({
+      type: "update",
+      id,
+      input,
+      updatedAt: new Date().toISOString(),
+    });
+  };
+
+  const celebrateCountdown = (id: string) => {
+    dispatch({ type: "celebrate", id, celebratedAt: new Date().toISOString() });
+  };
+
+  const setPriority = (id: string, isPriority: boolean) => {
+    dispatch({ type: "setPriority", id, isPriority });
+  };
+
+  const removeCountdown = (id: string) => {
+    dispatch({ type: "remove", id });
+  };
+
+  return (
+    <CountdownsContext.Provider
+      value={{
+        countdowns: state.countdowns,
+        isLoaded: state.isLoaded,
+        addCountdown,
+        updateCountdown,
+        celebrateCountdown,
+        setPriority,
+        removeCountdown,
+      }}
+    >
+      {children}
+    </CountdownsContext.Provider>
+  );
+}
+
+export function useCountdowns() {
+  const context = useContext(CountdownsContext);
+  if (!context) {
+    throw new Error("useCountdowns must be used inside CountdownsProvider");
+  }
+  return context;
+}
+
+export function useCountdown(id: string) {
+  return useCountdowns().countdowns.find((c) => c.id === id);
+}
+```
+
+**How `setPriority` keeps only one priority:** In a single pass over the list, the target
+countdown gets the new value. If you're _setting_ a priority, any other countdown that was the
+priority gets `false`. Removing a priority only touches the target. Doing both changes in one
+action means there's never a moment with two priorities, and it saves as one write.
+
+### Step 10.3 — The priority hero card
+
+`src/components/priority-countdown.tsx`:
+
+```tsx
+import { Link } from "expo-router";
+import { Fragment } from "react";
+import { Pressable, View } from "react-native";
+
+import { Text } from "@/components/ui/text";
+import { formatTargetDate, getTimeRemaining, pad } from "@/lib/time";
+import type { Countdown } from "@/types/countdown";
+
+type PriorityCountdownProps = {
+  countdown: Countdown;
+  now: number;
+};
+
+export function PriorityCountdown({ countdown, now }: PriorityCountdownProps) {
+  const { days, hours, minutes } = getTimeRemaining(countdown.targetDate, now);
+  const parts = [pad(days), pad(hours), pad(minutes)];
+
+  return (
+    <Link
+      href={{ pathname: "/countdown/[id]", params: { id: countdown.id } }}
+      asChild
+    >
+      <Pressable
+        className="mb-2 active:opacity-80"
+        accessibilityRole="button"
+        accessibilityLabel={`Priority countdown: ${countdown.title}, ${days} days, ${hours} hours, ${minutes} minutes remaining`}
+      >
+        <View className="items-center rounded-3xl border border-border bg-card px-6 py-8 shadow-sm shadow-black/5">
+          <View className="max-w-full items-center gap-1 rounded-2xl border border-black/20 bg-foreground px-6 py-4 shadow-lg shadow-black/30">
+            <View className="flex-row items-center">
+              {parts.map((part, index) => (
+                <Fragment key={index}>
+                  {index > 0 && (
+                    <Text className="px-2 text-3xl font-bold text-background">
+                      :
+                    </Text>
+                  )}
+                  <Text
+                    className="text-4xl font-semibold text-background"
+                    style={{ fontVariant: ["tabular-nums"] }}
+                  >
+                    {part}
+                  </Text>
+                </Fragment>
+              ))}
+            </View>
+            <Text
+              numberOfLines={1}
+              className="text-center text-base font-medium text-background opacity-70"
+            >
+              {countdown.title}
+            </Text>
+          </View>
+
+          <Text className="mt-5 text-sm text-muted-foreground">
+            {formatTargetDate(countdown.targetDate)}
+          </Text>
+        </View>
+      </Pressable>
+    </Link>
+  );
+}
+```
+
+**How the design works:**
+
+- **The dark pill holds two rows:** the `DD : HH : MM` digits, and the title underneath in
+  the same inverted color at `opacity-70`, so the time stays the focus.
+- **Long titles:** `numberOfLines={1}` cuts them off with "…", and `max-w-full` keeps the
+  pill from growing wider than the card.
+- **Inverted colors:** The pill uses `bg-foreground` with `text-background`. In light mode
+  that's near-black with white text, like the reference. In dark mode it flips to a light pill
+  with dark text, so it still stands out.
+- **Depth:** `shadow-lg shadow-black/30` and a subtle `border-black/20` lift the pill off the
+  card, matching the floating effect.
+- **`tabular-nums`** keeps each digit the same width, so the pill doesn't change size as the
+  numbers tick. The `:` separators get horizontal padding to match the spaced look.
+- **`accessibilityLabel`** gives VoiceOver a full sentence instead of reading the digits.
+
+### Step 10.4 — The footer
+
+`src/components/footer.tsx`:
+
+```tsx
+import { View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+
+import { Text } from "@/components/ui/text";
+
+export function Footer() {
+  const insets = useSafeAreaInsets();
+
+  return (
+    <View
+      className="items-center border-t border-border pt-3"
+      style={{ paddingBottom: Math.max(insets.bottom, 12) }}
+    >
+      <Text className="text-sm text-muted-foreground">Made for Genesee ❤️</Text>
+    </View>
+  );
+}
+```
+
+**Why `useSafeAreaInsets`:** On iPhones without a home button, the bottom of the screen has
+a home indicator bar. `insets.bottom` is its height, so the text sits just above it rather
+than under it. `Math.max(..., 12)` keeps some padding on devices where the inset is `0`.
+Expo Router already wraps the app in a `SafeAreaProvider`, so the hook works with no setup.
+
+### Step 10.5 — Update the list screen
+
+`src/app/index.tsx` (complete file):
+
+```tsx
+import { Link, Stack } from "expo-router";
+import { SectionList, View } from "react-native";
+
+import { CountdownCard } from "@/components/countdown-card";
+import { Footer } from "@/components/footer";
+import { PriorityCountdown } from "@/components/priority-countdown";
+import { Button } from "@/components/ui/button";
+import { Text } from "@/components/ui/text";
+import { useCountdowns } from "@/context/countdowns";
+import { useNow } from "@/hooks/use-now";
+import { isPast } from "@/lib/time";
+import type { Countdown } from "@/types/countdown";
+
+type Section = {
+  title: string;
+  data: Countdown[];
+};
+
+const byTargetDate = (a: Countdown, b: Countdown) =>
+  new Date(a.targetDate).getTime() - new Date(b.targetDate).getTime();
+
+export default function HomeScreen() {
+  const { countdowns, isLoaded } = useCountdowns();
+  const now = useNow();
+
+  const upcomingAll = countdowns
+    .filter((c) => !isPast(c.targetDate, now))
+    .sort(byTargetDate);
+
+  const priority = upcomingAll.find((c) => c.isPriority);
+  const upcoming = upcomingAll.filter((c) => c !== priority);
+
+  const past = countdowns
+    .filter((c) => isPast(c.targetDate, now))
+    .sort((a, b) => byTargetDate(b, a));
+
+  const sections: Section[] = [];
+  if (upcoming.length > 0) sections.push({ title: "Upcoming", data: upcoming });
+  if (past.length > 0) sections.push({ title: "Past", data: past });
+
+  return (
+    <View className="flex-1">
+      <Stack.Screen
+        options={{
+          headerRight: () => (
+            <Link href="/countdown/new" asChild>
+              <Button variant="ghost" size="sm">
+                <Text>New</Text>
+              </Button>
+            </Link>
+          ),
+        }}
+      />
+
+      {!isLoaded ? (
+        <View className="flex-1" />
+      ) : countdowns.length === 0 ? (
+        <View className="flex-1 items-center justify-center gap-4 p-6">
+          <Text className="text-xl font-semibold">No countdowns yet</Text>
+          <Text className="text-center text-muted-foreground">
+            Create one to start counting down to something.
+          </Text>
+          <Link href="/countdown/new" asChild>
+            <Button>
+              <Text>Create a countdown</Text>
+            </Button>
+          </Link>
+        </View>
+      ) : (
+        <SectionList
+          className="flex-1"
+          sections={sections}
+          keyExtractor={(item) => item.id}
+          extraData={now}
+          contentInsetAdjustmentBehavior="automatic"
+          contentContainerClassName="w-full max-w-2xl self-center gap-3 p-4"
+          stickySectionHeadersEnabled={false}
+          ListHeaderComponent={
+            priority ? (
+              <PriorityCountdown countdown={priority} now={now} />
+            ) : undefined
+          }
+          renderSectionHeader={({ section }) => (
+            <Text className="pt-4 text-xs font-semibold uppercase tracking-widest text-muted-foreground">
+              {section.title}
+            </Text>
+          )}
+          renderItem={({ item }) => (
+            <CountdownCard countdown={item} now={now} />
+          )}
+        />
+      )}
+
+      <Footer />
+    </View>
+  );
+}
+```
+
+**What changed:**
+
+- **The root is a `View` with `flex-1`.** It's a column with two children: the content
+  (`flex-1`, so it takes all the leftover height) and the `Footer` (only as tall as it needs).
+  That pins the footer to the bottom, and the list scrolls in the space above it. The empty
+  state is also `flex-1`, so it's centered in the space above the footer.
+- **The loading state renders `<View className="flex-1" />`** instead of `null`, so the footer
+  stays at the bottom even during the brief load.
+- **Priority:** `priority` is the first upcoming countdown with `isPriority`. It's removed
+  from the Upcoming section and rendered through `ListHeaderComponent`, a slot above the first
+  section that scrolls with the list.
+- **The empty state checks `countdowns.length === 0`** instead of `sections.length`. If your
+  only countdown is the priority, the sections are empty, but you should still see the hero,
+  not "No countdowns yet".
+- **`addCountdown` is gone from the destructure.** It was left over from the test button.
+
+### Step 10.6 — Priority toggle on the detail screen
+
+In `src/app/countdown/[id]/index.tsx`:
+
+1. Add `setPriority` to the destructure:
+
+   ```tsx
+   const { celebrateCountdown, setPriority, removeCountdown } = useCountdowns();
+   ```
+
+2. Add a handler next to `handleCelebrate`:
+
+   ```tsx
+   const handleTogglePriority = () => {
+     Haptics.selectionAsync();
+     setPriority(countdown.id, !countdown.isPriority);
+   };
+   ```
+
+3. In the actions `View` (`<View className="gap-3">`), add this as the **first** child,
+   above the Edit link:
+
+   ```tsx
+   {
+     !ended && (
+       <Button variant="secondary" onPress={handleTogglePriority}>
+         <Text>
+           {countdown.isPriority ? "★ Remove priority" : "☆ Set as priority"}
+         </Text>
+       </Button>
+     );
+   }
+   ```
+
+**How it works:**
+
+- **Only upcoming countdowns show the toggle.** The hero only shows upcoming countdowns, so
+  prioritizing a past one would do nothing visible.
+- **`Haptics.selectionAsync()`** is the light tick iOS uses for toggles. It's subtler than the
+  success buzz used for celebrating.
+- **★ / ☆** show the current state at a glance: filled means it's the priority.
+
+**Checkpoint:**
+
+1. The footer sits at the bottom of the home screen in the empty state, with the list, and
+   while scrolling a long list. It never scrolls away, and it isn't hidden by the home indicator.
+2. Open an upcoming countdown and tap **☆ Set as priority**. Go back, and it's a big hero
+   card at the top. It no longer appears in Upcoming.
+3. Make a different countdown the priority. The hero switches, and the first countdown goes
+   back to Upcoming.
+4. Tap the hero. It opens the detail screen, which shows **★ Remove priority**. Tap it, go
+   back, and the hero is gone.
+5. Make a countdown 1–2 minutes out the priority and wait. When it ends, the hero disappears
+   and it moves to Past with its 🎉 button.
+6. Reload the app. The priority is still there, so `isPriority` was saved.
+7. Check the hero in dark mode (the pill flips to light) and on iPad (it stays within the
+   capped list width).
+8. Try a long title. It cuts off with "…" inside the pill.
+
+Commit: `feat: add priority countdown and footer`.
+
+### Step 10.7 — Empty state when there's no priority
+
+When no countdown is the priority, the top of the list shows a dashed placeholder card that
+prompts the user to set one.
+
+`src/components/priority-empty-state.tsx`:
+
+```tsx
+import { Link } from "expo-router";
+import { View } from "react-native";
+
+import { Button } from "@/components/ui/button";
+import { Text } from "@/components/ui/text";
+
+type PriorityEmptyStateProps = {
+  hasUpcoming: boolean;
+};
+
+export function PriorityEmptyState({ hasUpcoming }: PriorityEmptyStateProps) {
+  return (
+    <View className="mb-2 items-center gap-2 rounded-3xl border-2 border-dashed border-border px-6 py-8">
+      <Text className="text-4xl" style={{ lineHeight: 48 }}>
+        ⭐
+      </Text>
+      <Text className="text-center text-lg font-semibold">
+        No priority countdown
+      </Text>
+      <Text className="text-center text-muted-foreground">
+        {hasUpcoming
+          ? "Open an upcoming countdown and tap ☆ Set as priority to feature it here."
+          : "Create a countdown, then set it as your priority to feature it here."}
+      </Text>
+      {!hasUpcoming && (
+        <Link href="/countdown/new" asChild>
+          <Button variant="outline" className="mt-2">
+            <Text>Create a countdown</Text>
+          </Button>
+        </Link>
+      )}
+    </View>
+  );
+}
+```
+
+In `src/app/index.tsx`, import it:
+
+```tsx
+import { PriorityEmptyState } from "@/components/priority-empty-state";
+```
+
+Then replace the `ListHeaderComponent` prop with:
+
+```tsx
+ListHeaderComponent={
+  priority ? (
+    <PriorityCountdown countdown={priority} now={now} />
+  ) : (
+    <PriorityEmptyState hasUpcoming={upcoming.length > 0} />
+  )
+}
+```
+
+**How it works:**
+
+- **The dashed border** (`border-2 border-dashed`) is a common "empty slot" pattern. It sits
+  where the hero would be, which tells the user what goes there.
+- **Two messages:** If there are upcoming countdowns, it explains how to pick one. If there are
+  none (only past ones), there's nothing to prioritize, so it offers a **Create a countdown**
+  button instead.
+- **`ListHeaderComponent` always renders something now**, either the hero or the placeholder,
+  so the `undefined` branch is gone.
+- **When the app has no countdowns at all,** the full-screen "No countdowns yet" empty state
+  still shows instead of the list, so you never see two empty states at once.
+
+**Checkpoint:** Remove the priority from your countdown. The dashed ⭐ card appears at the top
+of the list. Set a priority again, and the hero replaces it.
+
+### Step 10.8 — Secret message from the footer
+
+Tapping "Made for Genesee ❤️" opens a modal with a hidden message. There's no visual hint
+that the footer is tappable, which keeps it a secret.
+
+**1. Write the message** in `src/constants/secret-message.ts`:
+
+```ts
+export const SECRET_MESSAGE = "Write your secret message here.";
+```
+
+Use a template literal (backticks) if you want line breaks:
+
+```ts
+export const SECRET_MESSAGE = `First line.
+
+Second paragraph.`;
+```
+
+**2. Create the modal screen** at `src/app/secret.tsx`:
+
+```tsx
+import { useRouter } from "expo-router";
+import { Pressable, View } from "react-native";
+
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Text } from "@/components/ui/text";
+import { SECRET_MESSAGE } from "@/constants/secret-message";
+
+export default function SecretScreen() {
+  const router = useRouter();
+
+  return (
+    <View className="flex-1 items-center justify-center p-6">
+      <Pressable
+        accessibilityLabel="Close secret message"
+        onPress={() => router.back()}
+        className="absolute inset-0 bg-black/50"
+      />
+
+      <Card className="w-full max-w-sm items-center gap-3 px-6 py-8">
+        <Text className="text-6xl" style={{ lineHeight: 72 }}>
+          💌
+        </Text>
+        <Text className="text-center text-2xl font-bold">For Genesee</Text>
+        <Text className="text-center leading-6 text-muted-foreground">
+          {SECRET_MESSAGE}
+        </Text>
+        <Button className="mt-4 w-full" onPress={() => router.back()}>
+          <Text>Close</Text>
+        </Button>
+      </Card>
+    </View>
+  );
+}
+```
+
+**3. Register the route** in `src/app/_layout.tsx`, inside `<Stack>`:
+
+```tsx
+<Stack.Screen
+  name="secret"
+  options={{
+    presentation: "transparentModal",
+    animation: "fade",
+    headerShown: false,
+  }}
+/>
+```
+
+**4. Make the footer text open it.** `src/components/footer.tsx` (complete file):
+
+```tsx
+import { Link } from "expo-router";
+import { Pressable, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+
+import { Text } from "@/components/ui/text";
+
+export function Footer() {
+  const insets = useSafeAreaInsets();
+
+  return (
+    <View
+      className="items-center border-t border-border pt-3"
+      style={{ paddingBottom: Math.max(insets.bottom, 12) }}
+    >
+      <Link href="/secret" asChild>
+        <Pressable hitSlop={12} className="active:opacity-60">
+          <Text className="text-sm text-muted-foreground">
+            Made for Genesee ❤️
+          </Text>
+        </Pressable>
+      </Link>
+    </View>
+  );
+}
+```
+
+**How it works:**
+
+- **The same modal pattern as the celebration:** a transparent modal with a dimmed backdrop
+  (tap it to close), a centered card, and a Close button. It's a new top-level route, `/secret`.
+- **The message lives in its own file**, so you can edit it without touching any UI code. Like
+  everything else in the JavaScript bundle, it isn't truly hidden from someone who inspects the
+  app, but it's private from anyone just using it.
+- **`hitSlop={12}`** extends the tappable area 12 points beyond the small text in every
+  direction, so it's easy to hit.
+- **`active:opacity-60`** gives a subtle flash when tapped, so it feels responsive once someone
+  finds it.
+- **Keep `npx expo start` running** when you create `secret.tsx`, so typed routes pick up
+  `/secret` before you link to it from the footer.
+
+**Checkpoint:** Tap the footer text. The backdrop fades in with the 💌 card and your message.
+Tap Close or the backdrop to dismiss it. Check that a long message fits, and check dark mode.
+
+Commit: `feat: add priority empty state and secret message`.
 
 ---
 

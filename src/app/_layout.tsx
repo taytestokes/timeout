@@ -33,6 +33,14 @@ export default function RootLayout() {
             name="countdown/[id]/edit"
             options={{ presentation: "modal", title: "Edit Countdown" }}
           />
+          <Stack.Screen
+            name="countdown/[id]/done"
+            options={{
+              presentation: "transparentModal",
+              animation: "fade",
+              headerShown: false,
+            }}
+          />
         </Stack>
         <PortalHost />
       </CountdownsProvider>

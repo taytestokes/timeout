@@ -19,6 +19,8 @@ type Action =
   | { type: "hydrate"; countdowns: Countdown[] }
   | { type: "add"; countdown: Countdown }
   | { type: "update"; id: string; input: CountdownInput; updatedAt: string }
+  | { type: "celebrate"; id: string; celebratedAt: string }
+  | { type: "setPriority"; id: string; isPriority: boolean }
   | { type: "remove"; id: string };
 
 function reducer(state: State, action: Action): State {
@@ -32,9 +34,35 @@ function reducer(state: State, action: Action): State {
         ...state,
         countdowns: state.countdowns.map((c) =>
           c.id === action.id
-            ? { ...c, ...action.input, updatedAt: action.updatedAt }
+            ? {
+                ...c,
+                ...action.input,
+                updatedAt: action.updatedAt,
+                celebratedAt:
+                  c.targetDate === action.input.targetDate
+                    ? c.celebratedAt
+                    : undefined,
+              }
             : c,
         ),
+      };
+    case "celebrate":
+      return {
+        ...state,
+        countdowns: state.countdowns.map((c) =>
+          c.id === action.id ? { ...c, celebratedAt: action.celebratedAt } : c,
+        ),
+      };
+    case "setPriority":
+      return {
+        ...state,
+        countdowns: state.countdowns.map((c) => {
+          if (c.id === action.id)
+            return { ...c, isPriority: action.isPriority };
+          if (action.isPriority && c.isPriority)
+            return { ...c, isPriority: false };
+          return c;
+        }),
       };
     case "remove":
       return {
@@ -49,6 +77,8 @@ type CountdownsContextValue = {
   isLoaded: boolean;
   addCountdown: (input: CountdownInput) => Countdown;
   updateCountdown: (id: string, input: CountdownInput) => void;
+  celebrateCountdown: (id: string) => void;
+  setPriority: (id: string, isPriority: boolean) => void;
   removeCountdown: (id: string) => void;
 };
 
@@ -92,6 +122,14 @@ export function CountdownsProvider({ children }: PropsWithChildren) {
     });
   };
 
+  const celebrateCountdown = (id: string) => {
+    dispatch({ type: "celebrate", id, celebratedAt: new Date().toISOString() });
+  };
+
+  const setPriority = (id: string, isPriority: boolean) => {
+    dispatch({ type: "setPriority", id, isPriority });
+  };
+
   const removeCountdown = (id: string) => {
     dispatch({ type: "remove", id });
   };
@@ -103,6 +141,8 @@ export function CountdownsProvider({ children }: PropsWithChildren) {
         isLoaded: state.isLoaded,
         addCountdown,
         updateCountdown,
+        celebrateCountdown,
+        setPriority,
         removeCountdown,
       }}
     >
