@@ -23,7 +23,7 @@ export function CountdownCard({ countdown, now }: CountdownCardProps) {
 
   return (
     <Link
-      href={{ pathname: "/countdown/[id]/edit", params: { id: countdown.id } }}
+      href={{ pathname: "/countdown/[id]", params: { id: countdown.id } }}
       asChild
     >
       <Pressable className="active:opacity-70">
